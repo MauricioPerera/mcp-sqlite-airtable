@@ -1,0 +1,69 @@
+{
+  "name": "mcp-sqlite-events-server",
+  "version": "1.0.0",
+  "description": "MCP 2026-07-28 SQLite CRUD & Filtered Event-Subscription Server",
+  "license": "MIT",
+  "homepage": "https://mauricioperera.github.io/mcp-sqlite-airtable/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MauricioPerera/mcp-sqlite-airtable.git"
+  },
+  "type": "module",
+  "cloudflare": {
+    "bindings": {
+      "MCP_API_TOKEN": {
+        "description": "Token Bearer administrador raíz (mínimo 32 caracteres aleatorios, ej. openssl rand -base64 32). Protege /mcp, /health y /api/v1/*."
+      },
+      "ALLOWED_ORIGINS": {
+        "description": "Opcional. Lista separada por comas de orígenes CORS permitidos para tu web headless (ej. https://app.tudominio.com)."
+      },
+      "ALLOWED_HOSTNAMES": {
+        "description": "Opcional. Lista separada por comas de hostnames permitidos si conectas un dominio personalizado."
+      }
+    }
+  },
+  "main": "dist/index.js",
+  "bin": {
+    "mcp-sqlite-events-server": "dist/index.js",
+    "mcp-sqlite-log-client": "dist/client/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "start:stdio": "node dist/index.js --transport stdio",
+    "client": "node dist/client/cli.js",
+    "dev:client": "tsx src/client/cli.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "typecheck:worker": "tsc -p tsconfig.worker.json --noEmit",
+    "cf:build": "cf build",
+    "cf:dev": "cf dev",
+    "cf:deploy": "cf deploy",
+    "cf:build:local": "node ./node_modules/wrangler/bin/cf-wrangler.js build",
+    "cf:dev:local": "node ./node_modules/wrangler/bin/cf-wrangler.js dev",
+    "cf:setup": "tsx src/setup/cli.ts",
+    "cf:e2e": "tsx scripts/e2e-cloudflare.ts",
+    "setup": "node dist/setup/cli.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "agents": "^0.34.1",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@cloudflare/config": "^0.32.1",
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "@types/node": "^24.0.0",
+    "cf": "^1.0.0-rc.7",
+    "tsx": "^4.19.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0",
+    "wrangler": "^4.170.0"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

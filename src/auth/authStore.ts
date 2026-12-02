@@ -1,0 +1,305 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import type { SqlDriver } from '../db/sqlDriver.js';
+import {
+  buildPermissionsFromRole,
+  USER_TOKEN_PREFIX,
+  UserPermissionsSchema,
+  UserRoleSchema,
+  type AuthPrincipal,
+  type UserPermissions,
+  type UserPermissionsOverride,
+  type UserRecord,
+  type UserRole,
+} from './authTypes.js';
+
+interface RawUserRow extends Record<string, unknown> {
+  id: string;
+  name: string;
+  description: string | null;
+  token_hash: string;
+  token_prefix: string;
+  role: string;
+  permissions_json: string;
+  enabled: number;
+  expires_at: string | null;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+  last_used_at: string | null;
+}
+
+export interface CreateUserInput {
+  name: string;
+  description?: string;
+  role: UserRole;
+  permissions?: UserPermissionsOverride;
+  expiresAt?: string;
+  enabled?: boolean;
+  createdBy?: string;
+}
+
+export interface UpdateUserInput {
+  description?: string;
+  role?: UserRole;
+  permissions?: UserPermissionsOverride;
+  enabled?: boolean;
+  expiresAt?: string | null;
+}
+
+const USER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{1,63}$/;
+
+export function hashUserToken(rawToken: string): string {
+  return createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
+export function generateUserToken(): string {
+  return `${USER_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;
+}
+
+export class AuthStore {
+  constructor(private readonly driver: SqlDriver) {
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.driver.exec(`
+      CREATE TABLE IF NOT EXISTS "_mcp_users" (
+        "id" TEXT PRIMARY KEY,
+        "name" TEXT NOT NULL UNIQUE,
+        "description" TEXT,
+        "token_hash" TEXT NOT NULL UNIQUE,
+        "token_prefix" TEXT NOT NULL,
+        "role" TEXT NOT NULL,
+        "permissions_json" TEXT NOT NULL,
+        "enabled" INTEGER NOT NULL DEFAULT 1,
+        "expires_at" TEXT,
+        "created_by" TEXT,
+        "created_at" TEXT NOT NULL,
+        "updated_at" TEXT NOT NULL,
+        "last_used_at" TEXT
+      );
+      CREATE INDEX IF NOT EXISTS "_idx_mcp_users_token_hash"
+        ON "_mcp_users" ("token_hash");
+    `);
+  }
+
+  private parseRow(raw: RawUserRow): UserRecord {
+    const role = UserRoleSchema.parse(raw.role);
+    const parsedPerms = UserPermissionsSchema.parse(JSON.parse(raw.permissions_json));
+    return {
+      id: raw.id,
+      name: raw.name,
+      description: raw.description ?? undefined,
+      tokenPrefix: raw.token_prefix,
+      role,
+      permissions: parsedPerms,
+      enabled: Boolean(raw.enabled),
+      expiresAt: raw.expires_at ?? undefined,
+      createdBy: raw.created_by ?? undefined,
+      createdAt: raw.created_at,
+      updatedAt: raw.updated_at,
+      lastUsedAt: raw.last_used_at ?? undefined,
+    };
+  }
+
+  private validateUserName(name: string): string {
+    const trimmed = name.trim();
+    if (!USER_NAME_RE.test(trimmed)) {
+      throw new Error(
+        `Nombre de usuario inválido "${name}". Usa 2-64 caracteres alfanuméricos o "._@-".`,
+      );
+    }
+    return trimmed;
+  }
+
+  createUser(input: CreateUserInput): { user: UserRecord; token: string } {
+    const safeName = this.validateUserName(input.name);
+    const existing = this.getUserByNameOrId(safeName);
+    if (existing) {
+      throw new Error(`El usuario "${safeName}" ya existe.`);
+    }
+
+    if (input.expiresAt !== undefined) {
+      const ts = Date.parse(input.expiresAt);
+      if (Number.isNaN(ts)) {
+        throw new Error(`Fecha expiresAt inválida: "${input.expiresAt}". Usa formato ISO 8601.`);
+      }
+    }
+
+    const permissions = buildPermissionsFromRole(input.role, input.permissions);
+    const token = generateUserToken();
+    const tokenHash = hashUserToken(token);
+    const tokenPrefix = token.slice(0, 14);
+    const id = `usr_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const now = new Date().toISOString();
+
+    this.driver.run(
+      `INSERT INTO "_mcp_users"
+       ("id", "name", "description", "token_hash", "token_prefix", "role", "permissions_json", "enabled", "expires_at", "created_by", "created_at", "updated_at")
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      safeName,
+      input.description?.trim() || null,
+      tokenHash,
+      tokenPrefix,
+      input.role,
+      JSON.stringify(permissions),
+      input.enabled === false ? 0 : 1,
+      input.expiresAt ?? null,
+      input.createdBy ?? null,
+      now,
+      now,
+    );
+
+    const user = this.getUserByNameOrId(id)!;
+    return { user, token };
+  }
+
+  getUserByNameOrId(userRef: string): UserRecord | null {
+    const raw = this.driver.get<RawUserRow>(
+      `SELECT * FROM "_mcp_users" WHERE "id" = ? OR "name" = ? LIMIT 1`,
+      userRef,
+      userRef,
+    );
+    return raw ? this.parseRow(raw) : null;
+  }
+
+  listUsers(): UserRecord[] {
+    const rows = this.driver.all<RawUserRow>(
+      `SELECT * FROM "_mcp_users" ORDER BY "created_at" ASC`,
+    );
+    return rows.map((r) => this.parseRow(r));
+  }
+
+  updateUser(userRef: string, updates: UpdateUserInput): UserRecord {
+    const current = this.getUserByNameOrId(userRef);
+    if (!current) {
+      throw new Error(`El usuario "${userRef}" no existe.`);
+    }
+
+    if (updates.expiresAt !== undefined && updates.expiresAt !== null) {
+      if (Number.isNaN(Date.parse(updates.expiresAt))) {
+        throw new Error(`Fecha expiresAt inválida: "${updates.expiresAt}".`);
+      }
+    }
+
+    const nextRole = updates.role ?? current.role;
+    const nextPermissions: UserPermissions = updates.permissions
+      ? buildPermissionsFromRole(nextRole, {
+          actions: updates.permissions.actions ?? (updates.role ? undefined : current.permissions.actions),
+          allowedBases: updates.permissions.allowedBases ?? current.permissions.allowedBases,
+          allowedTables: updates.permissions.allowedTables ?? current.permissions.allowedTables,
+          tableRules: updates.permissions.tableRules ?? current.permissions.tableRules,
+          allowRawSql: updates.permissions.allowRawSql ?? (updates.role ? undefined : current.permissions.allowRawSql),
+        })
+      : updates.role && updates.role !== current.role
+        ? buildPermissionsFromRole(nextRole, {
+            allowedBases: current.permissions.allowedBases,
+            allowedTables: current.permissions.allowedTables,
+            tableRules: current.permissions.tableRules,
+          })
+        : current.permissions;
+
+    const nextEnabled = updates.enabled ?? current.enabled;
+    const nextExpiresAt =
+      updates.expiresAt === undefined ? current.expiresAt ?? null : updates.expiresAt;
+    const nextDescription =
+      updates.description === undefined ? current.description ?? null : updates.description.trim() || null;
+    const now = new Date().toISOString();
+
+    this.driver.run(
+      `UPDATE "_mcp_users"
+       SET "description" = ?, "role" = ?, "permissions_json" = ?, "enabled" = ?, "expires_at" = ?, "updated_at" = ?
+       WHERE "id" = ?`,
+      nextDescription,
+      nextRole,
+      JSON.stringify(nextPermissions),
+      nextEnabled ? 1 : 0,
+      nextExpiresAt,
+      now,
+      current.id,
+    );
+
+    return this.getUserByNameOrId(current.id)!;
+  }
+
+  rotateUserToken(userRef: string): { user: UserRecord; token: string } {
+    const current = this.getUserByNameOrId(userRef);
+    if (!current) {
+      throw new Error(`El usuario "${userRef}" no existe.`);
+    }
+
+    const token = generateUserToken();
+    const tokenHash = hashUserToken(token);
+    const tokenPrefix = token.slice(0, 14);
+    const now = new Date().toISOString();
+
+    this.driver.run(
+      `UPDATE "_mcp_users"
+       SET "token_hash" = ?, "token_prefix" = ?, "updated_at" = ?
+       WHERE "id" = ?`,
+      tokenHash,
+      tokenPrefix,
+      now,
+      current.id,
+    );
+
+    return {
+      user: this.getUserByNameOrId(current.id)!,
+      token,
+    };
+  }
+
+  deleteUser(userRef: string): { deleted: boolean; id?: string; name?: string } {
+    const current = this.getUserByNameOrId(userRef);
+    if (!current) {
+      return { deleted: false };
+    }
+    const info = this.driver.run(`DELETE FROM "_mcp_users" WHERE "id" = ?`, current.id);
+    return {
+      deleted: info.changes > 0,
+      id: current.id,
+      name: current.name,
+    };
+  }
+
+  authenticateToken(rawToken: string): AuthPrincipal | null {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return null;
+    const tokenHash = hashUserToken(trimmed);
+    const raw = this.driver.get<RawUserRow>(
+      `SELECT * FROM "_mcp_users" WHERE "token_hash" = ? LIMIT 1`,
+      tokenHash,
+    );
+    if (!raw || raw.enabled !== 1) {
+      return null;
+    }
+
+    if (raw.expires_at) {
+      const expiresMs = Date.parse(raw.expires_at);
+      if (!Number.isNaN(expiresMs) && expiresMs <= Date.now()) {
+        return null;
+      }
+    }
+
+    const user = this.parseRow(raw);
+    const now = new Date().toISOString();
+    try {
+      this.driver.run(
+        `UPDATE "_mcp_users" SET "last_used_at" = ? WHERE "id" = ?`,
+        now,
+        user.id,
+      );
+    } catch {
+      // Non-fatal metadata timestamp update
+    }
+
+    return {
+      id: user.id,
+      name: user.name,
+      role: user.role,
+      isRootAdmin: false,
+      permissions: user.permissions,
+    };
+  }
+}

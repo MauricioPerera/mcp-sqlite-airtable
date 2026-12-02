@@ -1,0 +1,9 @@
+# Token raíz (admin) para autenticar MCP (/mcp), /health y API REST (/api/v1/*).
+# Genera un valor seguro de 256 bits, por ejemplo con: openssl rand -base64 32
+MCP_API_TOKEN=reemplaza-con-un-token-secreto-de-al-menos-32-caracteres
+
+# Opcionales (descomenta si los necesitas):
+# ALLOWED_ORIGINS=https://mi-web.example.com
+# ALLOWED_HOSTNAMES=api.example.com
+# ALLOW_PRIVATE_WEBHOOKS=false
+# ALLOW_UNAUTHENTICATED_DEV=false
