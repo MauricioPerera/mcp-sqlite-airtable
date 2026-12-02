@@ -1,0 +1,433 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createMcpHandler } from '@modelcontextprotocol/server';
+import {
+  hostHeaderValidation,
+  localhostHostValidation,
+  localhostOriginValidation,
+  originValidation,
+  toNodeHandler,
+} from '@modelcontextprotocol/node';
+import type { SqliteStore } from '../db/sqliteStore.js';
+import type { EventHub } from '../events/eventHub.js';
+import { AirtableEngine } from '../airtable/airtableEngine.js';
+import { AuthStore } from '../auth/authStore.js';
+import { runWithPrincipal } from '../auth/authContext.js';
+import { ROOT_ADMIN_PRINCIPAL, type AuthPrincipal } from '../auth/authTypes.js';
+import {
+  handleRestApiRequest,
+  MAX_API_BODY_BYTES,
+  type RestApiDeps,
+} from '../api/restApi.js';
+import { createSqliteMcpServer } from './createServer.js';
+
+async function forwardNodeToRestApi(
+  req: IncomingMessage,
+  res: ServerResponse,
+  reqUrl: URL,
+  deps: RestApiDeps,
+): Promise<void> {
+  const method = (req.method ?? 'GET').toUpperCase();
+  let bodyBuffer: Buffer | undefined;
+
+  if (method !== 'GET' && method !== 'HEAD') {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_API_BODY_BYTES) {
+        res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'PayloadTooLarge', message: 'El cuerpo excede 1 MB.' }));
+        return;
+      }
+      chunks.push(buf);
+    }
+    bodyBuffer = Buffer.concat(chunks);
+  }
+
+  const abortController = new AbortController();
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  };
+  res.once('close', onResClose);
+
+  try {
+    const headers = new Headers();
+    for (const [key, val] of Object.entries(req.headers)) {
+      if (typeof val === 'string') {
+        headers.set(key, val);
+      } else if (Array.isArray(val)) {
+        for (const item of val) headers.append(key, item);
+      }
+    }
+
+    const webReq = new Request(reqUrl.toString(), {
+      method,
+      headers,
+      body: bodyBuffer ? new Uint8Array(bodyBuffer) : undefined,
+      signal: abortController.signal,
+    });
+
+    const webRes = await handleRestApiRequest(webReq, deps);
+
+    webRes.headers.forEach((value, key) => {
+      if (key.toLowerCase() === 'transfer-encoding') return;
+      res.setHeader(key, value);
+    });
+    res.statusCode = webRes.status;
+
+    if (!webRes.body) {
+      res.end();
+      return;
+    }
+
+    const reader = webRes.body.getReader();
+    try {
+      while (!abortController.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0 && !res.destroyed) {
+          res.write(value);
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  } finally {
+    res.off('close', onResClose);
+  }
+}
+
+function extractNodeBearerToken(authHeader: string | undefined): string | null {
+  if (!authHeader) return null;
+  const match = /^bearer\s+(.+)$/i.exec(authHeader.trim());
+  return match ? match[1].trim() : null;
+}
+
+function constantTimeTokenMatch(actual: string, expectedToken: string): boolean {
+  const actualDigest = createHash('sha256').update(actual, 'utf8').digest();
+  const expectedDigest = createHash('sha256').update(expectedToken, 'utf8').digest();
+  return timingSafeEqual(actualDigest, expectedDigest);
+}
+
+export interface StartHttpServerOptions {
+  store: SqliteStore;
+  hub: EventHub;
+  airtable?: AirtableEngine;
+  authStore?: AuthStore;
+  host?: string;
+  port?: number;
+  allowedHosts?: string[];
+  allowedOrigins?: string[];
+  apiToken?: string;
+  onError?: (error: Error) => void;
+}
+
+export interface HttpServerHandle {
+  server: Server;
+  host: string;
+  port: number;
+  url: string;
+  mcpUrl: string;
+  close: () => Promise<void>;
+}
+
+function extractHostname(entry: string): string {
+  const trimmed = entry.trim();
+  if (!trimmed) return trimmed;
+  try {
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`);
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function buildOriginMatcher(allowedOrigins?: string[]) {
+  if (!allowedOrigins || allowedOrigins.length === 0) {
+    return null;
+  }
+  const exactOrigins = new Set<string>();
+  const hostnames = new Set<string>();
+  for (const raw of allowedOrigins) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed === '*') {
+      exactOrigins.add('*');
+      continue;
+    }
+    if (trimmed.includes('://')) {
+      try {
+        exactOrigins.add(new URL(trimmed).origin.toLowerCase());
+        continue;
+      } catch {
+        // Fallback below
+      }
+    }
+    hostnames.add(extractHostname(trimmed));
+  }
+
+  return (originHeader: string | undefined): string | null => {
+    if (!originHeader) return null;
+    if (exactOrigins.has('*')) return originHeader;
+    try {
+      const parsed = new URL(originHeader);
+      if (exactOrigins.has(parsed.origin.toLowerCase())) {
+        return originHeader;
+      }
+      if (hostnames.has(parsed.hostname.toLowerCase())) {
+        return originHeader;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+}
+
+function applyCorsHeaders(res: ServerResponse, matchedOrigin: string | null): void {
+  if (!matchedOrigin) return;
+  res.setHeader('Access-Control-Allow-Origin', matchedOrigin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'Mcp-Session-Id, Mcp-Protocol-Version',
+  );
+}
+
+export async function startHttpServer(
+  options: StartHttpServerOptions,
+): Promise<HttpServerHandle> {
+  const host = options.host ?? '127.0.0.1';
+  const port = options.port ?? 3000;
+  const ownsAirtable = options.airtable === undefined;
+  const airtable =
+    options.airtable ??
+    new AirtableEngine(options.store, options.hub, options.onError);
+  const authStore = options.authStore ?? new AuthStore(options.store.getDriver());
+
+  const mcpHandler = createMcpHandler(
+    () => createSqliteMcpServer(options.store, options.hub, { airtable, authStore }),
+    {
+      bus: options.hub.bus,
+      legacy: 'stateless',
+      responseMode: 'auto',
+      onerror: options.onError,
+    },
+  );
+
+  const nodeMcpHandler = toNodeHandler(mcpHandler, {
+    onerror: options.onError,
+  });
+
+  const normalizedHosts = options.allowedHosts?.map(extractHostname).filter(Boolean);
+  const hasWildcardOrigin = options.allowedOrigins?.some((o) => o.trim() === '*') ?? false;
+  const normalizedOriginHosts = options.allowedOrigins?.map(extractHostname).filter(Boolean);
+  const matchAllowedOrigin = buildOriginMatcher(options.allowedOrigins);
+
+  const validateHost =
+    normalizedHosts && normalizedHosts.length > 0
+      ? hostHeaderValidation(normalizedHosts)
+      : localhostHostValidation();
+  const validateOrigin = hasWildcardOrigin
+    ? () => true
+    : normalizedOriginHosts && normalizedOriginHosts.length > 0
+      ? originValidation(normalizedOriginHosts)
+      : localhostOriginValidation();
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (!validateHost(req, res) || !validateOrigin(req, res)) {
+      return;
+    }
+
+    const requestOrigin =
+      typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    let matchedOrigin: string | null = null;
+    if (requestOrigin) {
+      if (matchAllowedOrigin) {
+        matchedOrigin = matchAllowedOrigin(requestOrigin);
+        if (!matchedOrigin) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: 'Forbidden',
+              message: 'Origin not allowed.',
+            }),
+          );
+          return;
+        }
+      } else {
+        matchedOrigin = requestOrigin;
+      }
+      applyCorsHeaders(res, matchedOrigin);
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        ...(matchedOrigin
+          ? {
+              'Access-Control-Allow-Origin': matchedOrigin,
+              Vary: 'Origin',
+            }
+          : {}),
+        'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers':
+          'Content-Type, Authorization, Mcp-Session-Id, Last-Event-ID, Accept, Mcp-Protocol-Version',
+        'Access-Control-Expose-Headers': 'Mcp-Session-Id, Mcp-Protocol-Version',
+        'Access-Control-Max-Age': '86400',
+      });
+      res.end();
+      return;
+    }
+
+    const authHeader =
+      typeof req.headers.authorization === 'string'
+        ? req.headers.authorization
+        : undefined;
+    const rawBearer = extractNodeBearerToken(authHeader);
+
+    let principal: AuthPrincipal | null = null;
+    if (rawBearer) {
+      if (options.apiToken && constantTimeTokenMatch(rawBearer, options.apiToken)) {
+        principal = ROOT_ADMIN_PRINCIPAL;
+      } else {
+        principal = authStore.authenticateToken(rawBearer);
+      }
+      if (!principal) {
+        res.writeHead(401, {
+          'content-type': 'application/json',
+          'www-authenticate': 'Bearer',
+        });
+        res.end(
+          JSON.stringify({
+            error: 'Unauthorized',
+            message: 'Valid Bearer token required.',
+          }),
+        );
+        return;
+      }
+    } else if (options.apiToken) {
+      res.writeHead(401, {
+        'content-type': 'application/json',
+        'www-authenticate': 'Bearer',
+      });
+      res.end(
+        JSON.stringify({
+          error: 'Unauthorized',
+          message: 'Valid Bearer token required.',
+        }),
+      );
+      return;
+    } else {
+      principal = ROOT_ADMIN_PRINCIPAL;
+    }
+
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? host}`);
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: 'Bad Request',
+          message: 'Malformed request URL or Host header.',
+        }),
+      );
+      return;
+    }
+
+    if (reqUrl.pathname === '/health' && req.method === 'GET') {
+      const payload = {
+        status: 'ok',
+        protocolRevision: '2026-07-28',
+        extensions: ['io.modelcontextprotocol/events'],
+        tables: options.store.listTables().length,
+        bases: airtable.listBases().length,
+        views: airtable.listViews().length,
+        activeSubscriptions: options.store.listSubscriptions().length,
+        latestEventSeq: options.store.getLatestSeq(),
+      };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (reqUrl.pathname === '/api/v1' || reqUrl.pathname.startsWith('/api/v1/')) {
+      void forwardNodeToRestApi(req, res, reqUrl, {
+        store: options.store,
+        airtable,
+        hub: options.hub,
+        principal,
+      }).catch((err) => {
+        options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+        }
+        if (!res.writableEnded) {
+          res.end(JSON.stringify({ ok: false, error: 'InternalError' }));
+        }
+      });
+      return;
+    }
+
+    if (reqUrl.pathname === '/mcp') {
+      void runWithPrincipal(principal, () => nodeMcpHandler(req, res));
+      return;
+    }
+
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        error: 'Not Found',
+        endpoints: ['/mcp', '/health', '/api/v1/openapi.json'],
+      }),
+    );
+  });
+
+  // Disable Node's default 5-minute requestTimeout so long-lived SSE streams stay open
+  server.requestTimeout = 0;
+  server.headersTimeout = 30_000;
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const address = server.address();
+  const actualPort =
+    typeof address === 'object' && address !== null ? address.port : port;
+  const baseUrl = `http://${host}:${actualPort}`;
+  let closed = false;
+
+  return {
+    server,
+    host,
+    port: actualPort,
+    url: baseUrl,
+    mcpUrl: `${baseUrl}/mcp`,
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      if (ownsAirtable) {
+        airtable.dispose();
+      }
+      await mcpHandler.close();
+      server.closeAllConnections?.();
+      if (server.listening) {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+      }
+    },
+  };
+}

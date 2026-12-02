@@ -1,0 +1,904 @@
+import { ZodError } from 'zod';
+import {
+  CrudOperationSchema,
+  decodeCursor,
+  encodeCursor,
+  FilterConditionSchema,
+  FilterOperatorSchema,
+  type CrudOperation,
+  type EventOccurrence,
+  type FilterCondition,
+  type OrderBy,
+} from '../types.js';
+import type { SqliteStoreCore } from '../db/sqliteStoreCore.js';
+import type { AirtableEngine } from '../airtable/airtableEngine.js';
+import type { EventHub } from '../events/eventHub.js';
+import {
+  assertPermission,
+  canPerform,
+  canReadPhysicalTable,
+  type AuthPrincipal,
+} from '../auth/authTypes.js';
+
+export const MAX_API_BODY_BYTES = 1_048_576;
+
+export interface RestApiDeps {
+  store: SqliteStoreCore;
+  airtable: AirtableEngine;
+  hub: EventHub;
+  principal: AuthPrincipal;
+}
+
+class ApiHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly code = 'API_ERROR',
+  ) {
+    super(message);
+  }
+}
+
+const DEFAULT_API_HEADERS: Record<string, string> = {
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+};
+
+function apiJson(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      ...DEFAULT_API_HEADERS,
+    },
+  });
+}
+
+function mapErrorToResponse(err: unknown): Response {
+  if (err instanceof ApiHttpError) {
+    return apiJson({ ok: false, error: err.code, message: err.message }, err.status);
+  }
+  if (err instanceof ZodError) {
+    return apiJson(
+      {
+        ok: false,
+        error: 'ValidationError',
+        message: err.issues.map((i) => i.message).join(' '),
+      },
+      400,
+    );
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  if (message.startsWith('Permiso denegado:')) {
+    return apiJson({ ok: false, error: 'Forbidden', message }, 403);
+  }
+  if (
+    /no existe|does not exist|not found|no se encontr/i.test(message) &&
+    !/sql/i.test(message)
+  ) {
+    return apiJson({ ok: false, error: 'NotFound', message }, 404);
+  }
+  if (/unique constraint failed|ya existe/i.test(message)) {
+    return apiJson({ ok: false, error: 'Conflict', message }, 409);
+  }
+  return apiJson({ ok: false, error: 'BadRequest', message }, 400);
+}
+
+function parseScalarFilterValue(raw: string): unknown {
+  if (raw === 'null') return null;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  if (raw !== '' && !Number.isNaN(Number(raw))) {
+    return Number(raw);
+  }
+  return raw;
+}
+
+export function parseFilterParam(raw: string): FilterCondition {
+  const firstColon = raw.indexOf(':');
+  if (firstColon <= 0) {
+    throw new ApiHttpError(
+      400,
+      `Filtro inválido "${raw}". Usa "columna:operador:valor" o "columna:is_null".`,
+      'InvalidFilter',
+    );
+  }
+  const column = raw.slice(0, firstColon).trim();
+  const rest = raw.slice(firstColon + 1);
+  const secondColon = rest.indexOf(':');
+  const rawOp = (secondColon === -1 ? rest : rest.slice(0, secondColon)).trim();
+  const operator = FilterOperatorSchema.parse(rawOp);
+
+  if (operator === 'is_null' || operator === 'is_not_null') {
+    return { column, operator };
+  }
+  if (secondColon === -1) {
+    throw new ApiHttpError(
+      400,
+      `El operador "${operator}" requiere valor ("columna:${operator}:valor").`,
+      'InvalidFilter',
+    );
+  }
+  const rawValue = rest.slice(secondColon + 1);
+  if (operator === 'in' || operator === 'not_in') {
+    const trimmed = rawValue.trim();
+    if (trimmed.startsWith('[')) {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (!Array.isArray(parsed)) {
+        throw new ApiHttpError(400, `Valor "${operator}" debe ser arreglo JSON.`, 'InvalidFilter');
+      }
+      return { column, operator, value: parsed };
+    }
+    const items =
+      trimmed === '' ? [] : trimmed.split(',').map((item) => parseScalarFilterValue(item.trim()));
+    return { column, operator, value: items };
+  }
+  return { column, operator, value: parseScalarFilterValue(rawValue) };
+}
+
+export function parseApiFilters(url: URL): FilterCondition[] {
+  const out: FilterCondition[] = [];
+  for (const single of url.searchParams.getAll('filter')) {
+    if (single.trim() !== '') {
+      out.push(parseFilterParam(single));
+    }
+  }
+  const jsonFilters = url.searchParams.get('filters');
+  if (jsonFilters && jsonFilters.trim() !== '') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(jsonFilters);
+    } catch {
+      throw new ApiHttpError(400, 'El parámetro "filters" debe ser JSON válido.', 'InvalidFilter');
+    }
+    const validated = FilterConditionSchema.array().parse(parsed);
+    out.push(...validated);
+  }
+  return out;
+}
+
+export function parseApiSorts(url: URL): OrderBy[] {
+  const out: OrderBy[] = [];
+  const rawSort = url.searchParams.get('sort');
+  if (rawSort) {
+    for (const part of rawSort.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith('-')) {
+        const col = trimmed.slice(1).trim();
+        if (col) out.push({ column: col, direction: 'desc' });
+      } else if (trimmed.startsWith('+')) {
+        const col = trimmed.slice(1).trim();
+        if (col) out.push({ column: col, direction: 'asc' });
+      } else {
+        out.push({ column: trimmed, direction: 'asc' });
+      }
+    }
+  }
+  return out;
+}
+
+export function parsePagination(url: URL): {
+  limit: number;
+  offset: number;
+  expandLinks: boolean;
+  visibleFields?: string[];
+} {
+  const rawLimit = url.searchParams.get('limit');
+  const rawOffset = url.searchParams.get('offset');
+  let limit = 50;
+  let offset = 0;
+
+  if (rawLimit !== null) {
+    const n = Number(rawLimit);
+    if (!Number.isInteger(n) || n < 1 || n > 1000) {
+      throw new ApiHttpError(400, 'Parámetro "limit" debe ser entero entre 1 y 1000.', 'BadQuery');
+    }
+    limit = n;
+  }
+  if (rawOffset !== null) {
+    const n = Number(rawOffset);
+    if (!Number.isInteger(n) || n < 0) {
+      throw new ApiHttpError(400, 'Parámetro "offset" debe ser entero >= 0.', 'BadQuery');
+    }
+    offset = n;
+  }
+
+  const rawExpand = url.searchParams.get('expandLinks');
+  const expandLinks = rawExpand === 'true' || rawExpand === '1';
+
+  const rawFields = url.searchParams.get('fields');
+  const visibleFields = rawFields
+    ? rawFields
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined;
+
+  return { limit, offset, expandLinks, visibleFields };
+}
+
+async function readApiJsonBody(request: Request): Promise<Record<string, unknown>> {
+  const contentLength = request.headers.get('content-length');
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > MAX_API_BODY_BYTES) {
+      throw new ApiHttpError(413, 'El cuerpo excede 1 MB.', 'PayloadTooLarge');
+    }
+  }
+  const buf = new Uint8Array(await request.arrayBuffer());
+  if (buf.byteLength > MAX_API_BODY_BYTES) {
+    throw new ApiHttpError(413, 'El cuerpo excede 1 MB.', 'PayloadTooLarge');
+  }
+  const text = new TextDecoder().decode(buf).trim();
+  if (!text) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new ApiHttpError(400, 'Cuerpo JSON inválido.', 'InvalidJson');
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new ApiHttpError(400, 'El cuerpo JSON debe ser un objeto.', 'InvalidJson');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function extractRecordData(body: Record<string, unknown>): {
+  data: Record<string, unknown>;
+  expandLinks?: boolean;
+} {
+  if (
+    typeof body.data === 'object' &&
+    body.data !== null &&
+    !Array.isArray(body.data)
+  ) {
+    return {
+      data: body.data as Record<string, unknown>,
+      expandLinks: typeof body.expandLinks === 'boolean' ? body.expandLinks : undefined,
+    };
+  }
+  return { data: body };
+}
+
+function parseRecordIdParam(raw: string): string | number {
+  const decoded = decodeURIComponent(raw);
+  if (/^\d+$/.test(decoded)) {
+    const n = Number(decoded);
+    if (Number.isSafeInteger(n)) return n;
+  }
+  return decoded;
+}
+
+function buildOpenApiSpec(origin: string) {
+  return {
+    openapi: '3.1.0',
+    info: {
+      title: 'MCP SQLite + Airtable Headless REST API',
+      version: '1.0.0',
+      description:
+        'API REST y SSE para consumir datos, vistas y eventos en tiempo real desde frontends headless u otros clientes, bajo el mismo control RBAC que el servidor MCP.',
+    },
+    servers: [{ url: `${origin}/api/v1` }],
+    components: {
+      securitySchemes: {
+        bearerAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          description: 'Token raíz MCP_API_TOKEN o token de agente mcp_u_...',
+        },
+      },
+    },
+    security: [{ bearerAuth: [] }],
+    paths: {
+      '/me': { get: { summary: 'Identidad y permisos efectivos del token conectado' } },
+      '/openapi.json': { get: { summary: 'Especificación OpenAPI 3.1' } },
+      '/bases': { get: { summary: 'Listar bases lógicas visibles' } },
+      '/bases/{baseId}': { get: { summary: 'Esquema completo de base (tablas, vistas)' } },
+      '/bases/{baseId}/search': { get: { summary: 'Búsqueda full-text por base o tabla (?q=...)' } },
+      '/bases/{baseId}/tables/{table}/records': {
+        get: { summary: 'Consultar registros (?filter=col:op:val&sort=-col&limit=50&offset=0&fields=a,b&expandLinks=true)' },
+        post: { summary: 'Crear registro tipado' },
+      },
+      '/bases/{baseId}/tables/{table}/records/{id}': {
+        get: { summary: 'Obtener registro por ID' },
+        patch: { summary: 'Actualizar registro por ID' },
+        delete: { summary: 'Eliminar registro por ID' },
+      },
+      '/bases/{baseId}/tables/{table}/upsert': { post: { summary: 'Upsert por matchFields' } },
+      '/bases/{baseId}/tables/{table}/export': { get: { summary: 'Exportar tabla/vista (?format=json|csv)' } },
+      '/bases/{baseId}/tables/{table}/records/{id}/comments': {
+        get: { summary: 'Listar comentarios del registro' },
+        post: { summary: 'Agregar comentario al registro' },
+      },
+      '/views': { get: { summary: 'Listar vistas guardadas (?baseId=&table=)' } },
+      '/views/{viewId}/records': { get: { summary: 'Consultar vista guardada (grid/kanban/list)' } },
+      '/tables': { get: { summary: 'Listar tablas SQLite físicas visibles' } },
+      '/tables/{table}': { get: { summary: 'Esquema de tabla SQLite física' } },
+      '/tables/{table}/records': {
+        get: { summary: 'Consultar registros SQLite' },
+        post: { summary: 'Crear registro SQLite' },
+      },
+      '/tables/{table}/records/{id}': {
+        get: { summary: 'Obtener registro SQLite por ID' },
+        patch: { summary: 'Actualizar registro SQLite por ID' },
+        delete: { summary: 'Eliminar registro SQLite por ID' },
+      },
+      '/events': { get: { summary: 'Consultar historial de eventos (?table=&cursor=&limit=)' } },
+      '/events/stream': {
+        get: { summary: 'Stream SSE en tiempo real (?table=*&ops=create,update,delete&cursor=)' },
+      },
+    },
+  };
+}
+
+function handleRestSseStream(request: Request, url: URL, deps: RestApiDeps): Response {
+  const { store, hub, principal } = deps;
+  const table = url.searchParams.get('table')?.trim() || '*';
+  if (table !== '*') {
+    assertPermission(principal, 'events', { physicalTable: table });
+    assertPermission(principal, 'read', { physicalTable: table });
+  } else {
+    assertPermission(principal, 'events');
+  }
+
+  const rawOps = url.searchParams.get('ops') ?? url.searchParams.get('operations');
+  const operations: CrudOperation[] = rawOps
+    ? rawOps
+        .split(',')
+        .map((s) => CrudOperationSchema.parse(s.trim()))
+    : ['create', 'update', 'delete'];
+
+  const filters = parseApiFilters(url);
+  const rawChanged = url.searchParams.get('changedFields');
+  const changedFields = rawChanged
+    ? rawChanged
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined;
+
+  const cursor =
+    url.searchParams.get('cursor') ??
+    request.headers.get('last-event-id') ??
+    undefined;
+
+  const rawHb = url.searchParams.get('heartbeatMs');
+  const heartbeatMs =
+    rawHb !== null && Number.isFinite(Number(rawHb))
+      ? Math.max(0, Math.min(60_000, Number(rawHb)))
+      : 15_000;
+
+  const encoder = new TextEncoder();
+  let cleanupFn: (() => void) | undefined;
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let closed = false;
+      let replaying = true;
+      const pendingLive: EventOccurrence[] = [];
+      let lastSeq = cursor ? decodeCursor(cursor) : store.getLatestSeq();
+      let latestCursor = cursor ?? encodeCursor(lastSeq);
+      let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+
+      const sendFrame = (eventName: string, payload: unknown, id?: string) => {
+        if (closed) return;
+        const lines: string[] = [];
+        if (id) lines.push(`id: ${id}`);
+        lines.push(`event: ${eventName}`);
+        lines.push(`data: ${JSON.stringify(payload)}`);
+        lines.push('', '');
+        try {
+          controller.enqueue(encoder.encode(lines.join('\n')));
+        } catch {
+          cleanup();
+        }
+      };
+
+      const emitIfAllowed = (occurrence: EventOccurrence) => {
+        const occSeq = decodeCursor(occurrence.cursor);
+        if (occSeq <= lastSeq) return;
+        lastSeq = occSeq;
+        latestCursor = occurrence.cursor;
+        if (canReadPhysicalTable(principal, occurrence.data.table)) {
+          sendFrame('db_event', occurrence, occurrence.cursor);
+        }
+      };
+
+      const unsubscribe = hub.addStreamListener(
+        {
+          table,
+          operations,
+          filters,
+          changedFields,
+          matchTarget: 'any',
+        },
+        (occurrence) => {
+          if (replaying) {
+            if (pendingLive.length < 2_000) {
+              pendingLive.push(occurrence);
+            }
+            return;
+          }
+          emitIfAllowed(occurrence);
+        },
+      );
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = undefined;
+        }
+        unsubscribe();
+        request.signal?.removeEventListener('abort', cleanup);
+        try {
+          controller.close();
+        } catch {
+          // Stream already closed
+        }
+      };
+      cleanupFn = cleanup;
+
+      sendFrame('active', { table, operations, cursor: latestCursor }, latestCursor);
+
+      if (cursor) {
+        let replayCursor = cursor;
+        for (let batchIdx = 0; batchIdx < 10 && !closed; batchIdx++) {
+          const backlog = store.pollEvents({
+            table,
+            operations,
+            filters,
+            changedFields,
+            cursor: replayCursor,
+            limit: 200,
+          });
+          for (const occ of backlog.occurrences) {
+            emitIfAllowed(occ);
+          }
+          if (!backlog.hasMore || backlog.occurrences.length === 0) {
+            break;
+          }
+          replayCursor = backlog.cursor;
+        }
+      }
+
+      for (const occ of pendingLive) {
+        emitIfAllowed(occ);
+      }
+      pendingLive.length = 0;
+      replaying = false;
+
+      if (heartbeatMs > 0 && !closed) {
+        heartbeatTimer = setInterval(() => {
+          sendFrame('heartbeat', { cursor: latestCursor });
+        }, heartbeatMs);
+      }
+
+      request.signal?.addEventListener('abort', cleanup, { once: true });
+    },
+    cancel() {
+      cleanupFn?.();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store',
+      connection: 'keep-alive',
+    },
+  });
+}
+
+export async function handleRestApiRequest(
+  request: Request,
+  deps: RestApiDeps,
+): Promise<Response> {
+  try {
+    const url = new URL(request.url);
+    const method = request.method.toUpperCase();
+    const { store, airtable, principal } = deps;
+
+    const rawSubPath = url.pathname.replace(/^\/api\/v1/, '') || '/';
+    const segments = rawSubPath
+      .split('/')
+      .filter(Boolean)
+      .map((s) => decodeURIComponent(s));
+
+    // GET /api/v1/me
+    if (method === 'GET' && segments.length === 1 && segments[0] === 'me') {
+      return apiJson({
+        principal: {
+          id: principal.id,
+          name: principal.name,
+          role: principal.role,
+          isRootAdmin: principal.isRootAdmin,
+          permissions: principal.permissions,
+        },
+      });
+    }
+
+    // GET /api/v1/openapi.json
+    if (method === 'GET' && segments.length === 1 && segments[0] === 'openapi.json') {
+      return apiJson(buildOpenApiSpec(url.origin));
+    }
+
+    // GET /api/v1/events/stream (SSE en vivo)
+    if (
+      method === 'GET' &&
+      segments.length === 2 &&
+      segments[0] === 'events' &&
+      segments[1] === 'stream'
+    ) {
+      return handleRestSseStream(request, url, deps);
+    }
+
+    // GET /api/v1/events
+    if (method === 'GET' && segments.length === 1 && segments[0] === 'events') {
+      const table = url.searchParams.get('table')?.trim() || '*';
+      if (table !== '*') {
+        assertPermission(principal, 'events', { physicalTable: table });
+        assertPermission(principal, 'read', { physicalTable: table });
+      } else {
+        assertPermission(principal, 'events');
+      }
+      const { limit } = parsePagination(url);
+      const cursor = url.searchParams.get('cursor') ?? undefined;
+      const filters = parseApiFilters(url);
+      const rawOps = url.searchParams.get('ops');
+      const operations = rawOps
+        ? rawOps.split(',').map((s) => CrudOperationSchema.parse(s.trim()))
+        : undefined;
+
+      const polled = store.pollEvents({
+        table,
+        operations,
+        filters,
+        cursor,
+        limit: Math.min(limit, 500),
+        ack: false,
+      });
+      const occurrences = polled.occurrences.filter((o) =>
+        canReadPhysicalTable(principal, o.data.table),
+      );
+      return apiJson({
+        occurrences,
+        cursor: polled.cursor,
+        hasMore: polled.hasMore,
+        truncated: polled.truncated,
+      });
+    }
+
+    // =========================================================================
+    // Vistas Guardadas: /api/v1/views & /api/v1/views/:viewId/records
+    // =========================================================================
+
+    if (method === 'GET' && segments.length === 1 && segments[0] === 'views') {
+      const baseId = url.searchParams.get('baseId')?.trim() || undefined;
+      const table = url.searchParams.get('table')?.trim() || undefined;
+      if (baseId && table) {
+        assertPermission(principal, 'read', { baseId, table });
+      } else if (baseId) {
+        assertPermission(principal, 'read', { baseId });
+      }
+      const views = airtable
+        .listViews(baseId, table)
+        .filter((v) => canPerform(principal, 'read', { baseId: v.baseId, table: v.tableSlug }));
+      return apiJson({ views });
+    }
+
+    if (
+      method === 'GET' &&
+      segments.length === 3 &&
+      segments[0] === 'views' &&
+      segments[2] === 'records'
+    ) {
+      const viewId = segments[1];
+      const view = airtable.getView(viewId);
+      if (!view) {
+        assertPermission(principal, 'read');
+        return apiJson({ ok: false, error: 'NotFound', message: `La vista "${viewId}" no existe.` }, 404);
+      }
+      assertPermission(principal, 'read', { baseId: view.baseId, table: view.tableSlug });
+      const { limit, offset, expandLinks } = parsePagination(url);
+      return apiJson(airtable.queryView(viewId, { limit, offset, expandLinks }));
+    }
+
+    // =========================================================================
+    // Bases & Tablas Airtable: /api/v1/bases/...
+    // =========================================================================
+
+    if (method === 'GET' && segments.length === 1 && segments[0] === 'bases') {
+      const bases = airtable
+        .listBases()
+        .filter((b) => canPerform(principal, 'read', { baseId: b.id }));
+      return apiJson({ bases });
+    }
+
+    if (segments[0] === 'bases' && segments.length >= 2) {
+      const baseId = segments[1];
+
+      // GET /api/v1/bases/:baseId
+      if (method === 'GET' && segments.length === 2) {
+        assertPermission(principal, 'read', { baseId });
+        const schema = airtable.getBaseSchema(baseId);
+        return apiJson({
+          base: schema.base,
+          tables: schema.tables.filter((t) =>
+            canPerform(principal, 'read', { baseId, table: t.slug }),
+          ),
+          views: schema.views.filter((v) =>
+            canPerform(principal, 'read', { baseId, table: v.tableSlug }),
+          ),
+          automations: canPerform(principal, 'automations', { baseId })
+            ? schema.automations
+            : [],
+        });
+      }
+
+      // GET /api/v1/bases/:baseId/search?q=...
+      if (method === 'GET' && segments.length === 3 && segments[2] === 'search') {
+        const q = url.searchParams.get('q')?.trim();
+        if (!q) {
+          return apiJson({ ok: false, error: 'BadRequest', message: 'Falta parámetro ?q=...' }, 400);
+        }
+        const tableSlug = url.searchParams.get('table')?.trim() || undefined;
+        if (tableSlug) {
+          assertPermission(principal, 'read', { baseId, table: tableSlug });
+        } else {
+          assertPermission(principal, 'read', { baseId });
+        }
+        const { limit } = parsePagination(url);
+        const matches = airtable
+          .searchRecords(baseId, q, { tableSlug, limit })
+          .filter((m) => canPerform(principal, 'read', { baseId, table: m.table }));
+        return apiJson({ matches });
+      }
+
+      // /api/v1/bases/:baseId/tables/:table/...
+      if (segments[2] === 'tables' && segments.length >= 4) {
+        const tableSlug = segments[3];
+
+        // POST /api/v1/bases/:baseId/tables/:table/upsert
+        if (method === 'POST' && segments.length === 5 && segments[4] === 'upsert') {
+          assertPermission(principal, 'create', { baseId, table: tableSlug });
+          assertPermission(principal, 'update', { baseId, table: tableSlug });
+          const body = await readApiJsonBody(request);
+          const matchFields = Array.isArray(body.matchFields)
+            ? body.matchFields.map(String)
+            : [];
+          const { data } = extractRecordData(body);
+          const res = airtable.upsertRecord(baseId, tableSlug, matchFields, data);
+          return apiJson(res, res.action === 'created' ? 201 : 200);
+        }
+
+        // GET /api/v1/bases/:baseId/tables/:table/export
+        if (method === 'GET' && segments.length === 5 && segments[4] === 'export') {
+          const viewId = url.searchParams.get('viewId')?.trim() || undefined;
+          if (viewId) {
+            const view = airtable.getView(viewId);
+            if (view) {
+              assertPermission(principal, 'read', {
+                baseId: view.baseId,
+                table: view.tableSlug,
+              });
+            }
+          }
+          assertPermission(principal, 'read', { baseId, table: tableSlug });
+          const format = url.searchParams.get('format') === 'csv' ? 'csv' : 'json';
+          const { expandLinks } = parsePagination(url);
+          const exported = airtable.exportTable(baseId, tableSlug, format, {
+            viewId,
+            expandLinks,
+          });
+          if (format === 'csv') {
+            return new Response(exported.content, {
+              status: 200,
+              headers: {
+                'content-type': 'text/csv; charset=utf-8',
+                'content-disposition': `attachment; filename="${baseId}-${tableSlug}.csv"`,
+                ...DEFAULT_API_HEADERS,
+              },
+            });
+          }
+          return apiJson({
+            format: exported.format,
+            rowCount: exported.rowCount,
+            truncated: exported.truncated,
+            rows: JSON.parse(exported.content),
+          });
+        }
+
+        // /api/v1/bases/:baseId/tables/:table/records
+        if (segments.length === 5 && segments[4] === 'records') {
+          if (method === 'GET') {
+            assertPermission(principal, 'read', { baseId, table: tableSlug });
+            const { limit, offset, expandLinks, visibleFields } = parsePagination(url);
+            const filters = parseApiFilters(url);
+            const sorts = parseApiSorts(url);
+            return apiJson(
+              airtable.readRecords(baseId, tableSlug, {
+                filters,
+                sorts,
+                visibleFields,
+                limit,
+                offset,
+                expandLinks,
+              }),
+            );
+          }
+
+          if (method === 'POST') {
+            assertPermission(principal, 'create', { baseId, table: tableSlug });
+            const body = await readApiJsonBody(request);
+            const { data, expandLinks } = extractRecordData(body);
+            const res = airtable.createRecord(baseId, tableSlug, data, { expandLinks });
+            return apiJson({ row: res.row, eventId: res.event.eventId }, 201);
+          }
+        }
+
+        // /api/v1/bases/:baseId/tables/:table/records/:id
+        if (segments.length === 6 && segments[4] === 'records') {
+          const rowId = parseRecordIdParam(segments[5]);
+          if (method === 'GET') {
+            assertPermission(principal, 'read', { baseId, table: tableSlug });
+            const { expandLinks } = parsePagination(url);
+            const row = airtable.getRecord(baseId, tableSlug, rowId, { expandLinks });
+            if (!row) {
+              return apiJson({ ok: false, error: 'NotFound', message: `Registro "${rowId}" no encontrado.` }, 404);
+            }
+            return apiJson({ row });
+          }
+
+          if (method === 'PATCH' || method === 'PUT') {
+            assertPermission(principal, 'update', { baseId, table: tableSlug });
+            const body = await readApiJsonBody(request);
+            const { data, expandLinks } = extractRecordData(body);
+            const res = airtable.updateRecord(baseId, tableSlug, rowId, data, { expandLinks });
+            return apiJson({ row: res.row, eventId: res.event.eventId });
+          }
+
+          if (method === 'DELETE') {
+            assertPermission(principal, 'delete', { baseId, table: tableSlug });
+            const res = airtable.deleteRecord(baseId, tableSlug, rowId);
+            if (!res.deleted) {
+              return apiJson({ ok: false, error: 'NotFound', message: `Registro "${rowId}" no encontrado.` }, 404);
+            }
+            return apiJson(res);
+          }
+        }
+
+        // /api/v1/bases/:baseId/tables/:table/records/:id/comments
+        if (
+          segments.length === 7 &&
+          segments[4] === 'records' &&
+          segments[6] === 'comments'
+        ) {
+          const rowId = parseRecordIdParam(segments[5]);
+          if (method === 'GET') {
+            assertPermission(principal, 'read', { baseId, table: tableSlug });
+            return apiJson({ comments: airtable.listComments(baseId, tableSlug, rowId) });
+          }
+          if (method === 'POST') {
+            assertPermission(principal, 'create', { baseId, table: tableSlug });
+            const body = await readApiJsonBody(request);
+            const text = typeof body.body === 'string' ? body.body.trim() : '';
+            if (!text) {
+              return apiJson({ ok: false, error: 'BadRequest', message: 'El campo "body" es requerido.' }, 400);
+            }
+            const author =
+              typeof body.author === 'string' && body.author.trim()
+                ? body.author.trim()
+                : principal.name;
+            const comment = airtable.addComment(baseId, tableSlug, rowId, author, text);
+            return apiJson({ comment }, 201);
+          }
+        }
+      }
+    }
+
+    // =========================================================================
+    // Tablas SQLite crudas: /api/v1/tables/...
+    // =========================================================================
+
+    if (method === 'GET' && segments.length === 1 && segments[0] === 'tables') {
+      const tables = store
+        .listTables()
+        .filter((t) => canReadPhysicalTable(principal, t.name));
+      return apiJson({ tables });
+    }
+
+    if (segments[0] === 'tables' && segments.length >= 2) {
+      const table = segments[1];
+
+      // GET /api/v1/tables/:table
+      if (method === 'GET' && segments.length === 2) {
+        assertPermission(principal, 'read', { physicalTable: table });
+        return apiJson({ table: store.describeTable(table) });
+      }
+
+      // /api/v1/tables/:table/records
+      if (segments.length === 3 && segments[2] === 'records') {
+        if (method === 'GET') {
+          assertPermission(principal, 'read', { physicalTable: table });
+          const { limit, offset, visibleFields } = parsePagination(url);
+          const filters = parseApiFilters(url);
+          const orderBy = parseApiSorts(url);
+          return apiJson(
+            store.readRecords(table, {
+              filters,
+              columns: visibleFields,
+              orderBy,
+              limit,
+              offset,
+            }),
+          );
+        }
+
+        if (method === 'POST') {
+          assertPermission(principal, 'create', { physicalTable: table });
+          const body = await readApiJsonBody(request);
+          const { data } = extractRecordData(body);
+          const res = store.createRecord(table, data);
+          return apiJson({ row: res.row, eventId: res.event.eventId, seq: res.event.seq }, 201);
+        }
+      }
+
+      // /api/v1/tables/:table/records/:id
+      if (segments.length === 4 && segments[2] === 'records') {
+        const id = parseRecordIdParam(segments[3]);
+        if (method === 'GET') {
+          assertPermission(principal, 'read', { physicalTable: table });
+          const row = store.getRecord(table, id);
+          if (!row) {
+            return apiJson({ ok: false, error: 'NotFound', message: `Registro "${id}" no encontrado.` }, 404);
+          }
+          return apiJson({ row });
+        }
+
+        if (method === 'PATCH' || method === 'PUT') {
+          assertPermission(principal, 'update', { physicalTable: table });
+          const body = await readApiJsonBody(request);
+          const { data } = extractRecordData(body);
+          const res = store.updateRecords(table, { id, data });
+          if (res.updatedCount === 0) {
+            return apiJson({ ok: false, error: 'NotFound', message: `Registro "${id}" no encontrado.` }, 404);
+          }
+          return apiJson({
+            updatedCount: res.updatedCount,
+            row: res.rows[0] ?? null,
+            eventIds: res.events.map((e) => e.eventId),
+          });
+        }
+
+        if (method === 'DELETE') {
+          assertPermission(principal, 'delete', { physicalTable: table });
+          const res = store.deleteRecords(table, { id });
+          if (res.deletedCount === 0) {
+            return apiJson({ ok: false, error: 'NotFound', message: `Registro "${id}" no encontrado.` }, 404);
+          }
+          return apiJson({
+            deletedCount: res.deletedCount,
+            deletedRows: res.deletedRows,
+            eventIds: res.events.map((e) => e.eventId),
+          });
+        }
+      }
+    }
+
+    return apiJson(
+      {
+        ok: false,
+        error: 'NotFound',
+        message: `Endpoint REST no encontrado: ${method} ${url.pathname}`,
+        spec: '/api/v1/openapi.json',
+      },
+      404,
+    );
+  } catch (err) {
+    return mapErrorToResponse(err);
+  }
+}

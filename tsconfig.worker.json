@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": ["@cloudflare/workers-types", "node"],
+    "esModuleInterop": true,
+    "resolveJsonModule": true
+  },
+  "include": [
+    "src/worker.ts",
+    "src/types.ts",
+    "src/api/**/*.ts",
+    "src/auth/**/*.ts",
+    "src/airtable/**/*.ts",
+    "src/events/**/*.ts",
+    "src/db/sqlDriver.ts",
+    "src/db/durableObjectSqlDriver.ts",
+    "src/db/sqlSafety.ts",
+    "src/db/sqliteStoreCore.ts",
+    "src/mcp/authTools.ts",
+    "src/mcp/createServer.ts",
+    "src/mcp/eventsExtension.ts",
+    "src/mcp/airtableTools.ts",
+    "cloudflare.config.ts"
+  ]
+}

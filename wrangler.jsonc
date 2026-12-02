@@ -1,0 +1,24 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mcp-sqlite-airtable",
+  "main": "./src/worker.ts",
+  "compatibility_date": "2026-08-04",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "AIRTABLE_MCP",
+        "class_name": "AirtableMcpAgent"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["AirtableMcpAgent"]
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

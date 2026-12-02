@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.cloudflare/
+.wrangler/
+data/
+logs/
+*.sqlite
+*.sqlite-*
+.dev.vars
+!.dev.vars.example
+.env
+.env.*
+!.env.example
+coverage/
