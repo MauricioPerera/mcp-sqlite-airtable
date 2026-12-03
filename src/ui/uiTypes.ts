@@ -214,4 +214,6 @@ export interface UiRouterDeps {
   principal: AuthPrincipal | null;
   verifyRootToken?: (token: string) => Promise<boolean> | boolean;
   getRootSecretFingerprint?: () => string | undefined;
+  clientIp?: string;
+  trustProxyHeaders?: boolean;
 }

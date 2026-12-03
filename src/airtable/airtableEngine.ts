@@ -381,6 +381,9 @@ export class AirtableEngine {
       this.driver.run(`DELETE FROM "_mcp_tables" WHERE "base_id" = ?`, id);
       this.driver.run(`DELETE FROM "_mcp_automations" WHERE "base_id" = ?`, id);
       this.driver.run(`DELETE FROM "_mcp_comments" WHERE "base_id" = ?`, id);
+      if (this.hasUiPagesTable()) {
+        this.driver.run(`DELETE FROM "_mcp_ui_pages" WHERE "base_id" = ?`, id);
+      }
       this.driver.run(`DELETE FROM "_mcp_bases" WHERE "id" = ?`, id);
     });
     this.hub.notifyResourcesListChanged();
@@ -408,6 +411,307 @@ export class AirtableEngine {
   // =========================================================================
   // Tables & Fields (Rich Schema & Evolution)
   // =========================================================================
+
+  private hasUiPagesTable(): boolean {
+    const row = this.driver.get<{ name: string }>(
+      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '_mcp_ui_pages'`,
+    );
+    return Boolean(row);
+  }
+
+  private cleanupUiPagesForField(
+    baseId: string,
+    tableSlug: string,
+    oldFieldName: string,
+    newFieldName: string | null,
+    now: string,
+  ): void {
+    if (!this.hasUiPagesTable()) return;
+    const rows = this.driver.all<{ id: string; config_json: string }>(
+      `SELECT "id", "config_json" FROM "_mcp_ui_pages" WHERE "base_id" = ? AND "table_slug" = ?`,
+      baseId,
+      tableSlug,
+    );
+    for (const row of rows) {
+      let cfg: Record<string, unknown>;
+      try {
+        cfg = JSON.parse(row.config_json) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      let mutated = false;
+      if (Array.isArray(cfg.fields)) {
+        const nextFields = newFieldName
+          ? cfg.fields.map((f) => {
+              if (f && typeof f === 'object' && (f as { name?: unknown }).name === oldFieldName) {
+                mutated = true;
+                return { ...(f as Record<string, unknown>), name: newFieldName };
+              }
+              return f;
+            })
+          : cfg.fields.filter((f) => {
+              const keep = !(f && typeof f === 'object' && (f as { name?: unknown }).name === oldFieldName);
+              if (!keep) mutated = true;
+              return keep;
+            });
+        cfg.fields = nextFields;
+      }
+      if (cfg.hiddenDefaults && typeof cfg.hiddenDefaults === 'object' && !Array.isArray(cfg.hiddenDefaults)) {
+        const hd = { ...(cfg.hiddenDefaults as Record<string, unknown>) };
+        if (Object.prototype.hasOwnProperty.call(hd, oldFieldName)) {
+          mutated = true;
+          if (newFieldName) {
+            hd[newFieldName] = hd[oldFieldName];
+          }
+          delete hd[oldFieldName];
+          cfg.hiddenDefaults = hd;
+        }
+      }
+      if (Array.isArray(cfg.visibleFields)) {
+        const nextVisible = newFieldName
+          ? cfg.visibleFields.map((v) => {
+              if (v === oldFieldName) {
+                mutated = true;
+                return newFieldName;
+              }
+              return v;
+            })
+          : cfg.visibleFields.filter((v) => {
+              if (v === oldFieldName) {
+                mutated = true;
+                return false;
+              }
+              return true;
+            });
+        cfg.visibleFields = nextVisible;
+      }
+      if (Array.isArray(cfg.forcedFilters)) {
+        const nextFilters = newFieldName
+          ? cfg.forcedFilters.map((f) => {
+              if (f && typeof f === 'object' && (f as { column?: unknown }).column === oldFieldName) {
+                mutated = true;
+                return { ...(f as Record<string, unknown>), column: newFieldName };
+              }
+              return f;
+            })
+          : cfg.forcedFilters.filter((f) => {
+              const keep = !(
+                f &&
+                typeof f === 'object' &&
+                (f as { column?: unknown }).column === oldFieldName
+              );
+              if (!keep) mutated = true;
+              return keep;
+            });
+        cfg.forcedFilters = nextFilters;
+      }
+      if (Array.isArray(cfg.sorts)) {
+        const nextSorts = newFieldName
+          ? cfg.sorts.map((s) => {
+              if (s && typeof s === 'object' && (s as { column?: unknown }).column === oldFieldName) {
+                mutated = true;
+                return { ...(s as Record<string, unknown>), column: newFieldName };
+              }
+              return s;
+            })
+          : cfg.sorts.filter((s) => {
+              const keep = !(
+                s &&
+                typeof s === 'object' &&
+                (s as { column?: unknown }).column === oldFieldName
+              );
+              if (!keep) mutated = true;
+              return keep;
+            });
+        cfg.sorts = nextSorts;
+      }
+      if (cfg.groupBy === oldFieldName) {
+        mutated = true;
+        if (newFieldName) {
+          cfg.groupBy = newFieldName;
+        } else {
+          delete cfg.groupBy;
+        }
+      }
+      if (mutated) {
+        this.driver.run(
+          `UPDATE "_mcp_ui_pages" SET "config_json" = ?, "updated_at" = ? WHERE "id" = ?`,
+          JSON.stringify(cfg),
+          now,
+          row.id,
+        );
+      }
+    }
+  }
+
+  private cleanupUiPagesForViewDelete(viewId: string, now: string): void {
+    if (!this.hasUiPagesTable()) return;
+    const rows = this.driver.all<{ id: string; config_json: string }>(
+      `SELECT "id", "config_json" FROM "_mcp_ui_pages" WHERE "config_json" LIKE ?`,
+      `%${viewId}%`,
+    );
+    for (const row of rows) {
+      let cfg: Record<string, unknown>;
+      try {
+        cfg = JSON.parse(row.config_json) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (cfg.viewId !== viewId) continue;
+      delete cfg.viewId;
+      this.driver.run(
+        `UPDATE "_mcp_ui_pages" SET "config_json" = ?, "updated_at" = ? WHERE "id" = ?`,
+        JSON.stringify(cfg),
+        now,
+        row.id,
+      );
+    }
+  }
+
+  private cleanDanglingLinksToRecord(
+    baseId: string,
+    deletedTableSlug: string,
+    deletedIdStr: string,
+  ): void {
+    const linkRows = this.driver.all<RawFieldRow>(
+      `SELECT * FROM "_mcp_fields" WHERE "base_id" = ? AND "type" = 'link'`,
+      baseId,
+    );
+    for (const rawField of linkRows) {
+      let options: FieldOptions = {};
+      try {
+        options = JSON.parse(rawField.options_json || '{}') as FieldOptions;
+      } catch {
+        continue;
+      }
+      if (options.targetTable !== deletedTableSlug) continue;
+      const sourceTableRow = this.driver.get<RawTableRow>(
+        `SELECT * FROM "_mcp_tables" WHERE "base_id" = ? AND "slug" = ?`,
+        baseId,
+        rawField.table_slug,
+      );
+      if (!sourceTableRow) continue;
+      const fieldCol = validateIdentifier(rawField.name);
+      const physical = sourceTableRow.physical_table;
+
+      if (!options.multiple) {
+        this.driver.run(
+          `UPDATE "${physical}" SET "${fieldCol}" = NULL WHERE CAST("${fieldCol}" AS TEXT) = ?`,
+          deletedIdStr,
+        );
+        continue;
+      }
+
+      const referencingRows = this.driver.all<{ id: string | number; val: unknown }>(
+        `SELECT "id", "${fieldCol}" AS "val" FROM "${physical}" WHERE "${fieldCol}" IS NOT NULL`,
+      );
+      for (const r of referencingRows) {
+        if (typeof r.val === 'string') {
+          let parsed: unknown = null;
+          try {
+            parsed = JSON.parse(r.val);
+          } catch {
+            if (r.val === deletedIdStr) {
+              this.driver.run(
+                `UPDATE "${physical}" SET "${fieldCol}" = '[]' WHERE "id" = ?`,
+                r.id,
+              );
+            }
+            continue;
+          }
+          if (Array.isArray(parsed)) {
+            const filtered = parsed.filter((item) => String(item) !== deletedIdStr);
+            if (filtered.length !== parsed.length) {
+              this.driver.run(
+                `UPDATE "${physical}" SET "${fieldCol}" = ? WHERE "id" = ?`,
+                JSON.stringify(filtered.map((item) => String(item))),
+                r.id,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  findTableByPhysicalName(
+    physicalTable: string,
+  ): { baseId: string; tableSlug: string; table: AirtableTable } | null {
+    const row = this.driver.get<RawTableRow>(
+      `SELECT * FROM "_mcp_tables" WHERE "physical_table" = ?`,
+      physicalTable,
+    );
+    if (!row) return null;
+    return {
+      baseId: row.base_id,
+      tableSlug: row.slug,
+      table: this.getTable(row.base_id, row.slug),
+    };
+  }
+
+  deleteTable(
+    baseId: string,
+    tableSlug: string,
+  ): { deleted: boolean; baseId: string; tableSlug: string } {
+    const safeBase = validateIdentifier(baseId);
+    const safeSlug = validateIdentifier(tableSlug);
+    const row = this.driver.get<RawTableRow>(
+      `SELECT * FROM "_mcp_tables" WHERE "base_id" = ? AND "slug" = ?`,
+      safeBase,
+      safeSlug,
+    );
+    if (!row) {
+      return { deleted: false, baseId: safeBase, tableSlug: safeSlug };
+    }
+
+    const inboundLinks = this.driver.all<RawFieldRow>(
+      `SELECT * FROM "_mcp_fields" WHERE "base_id" = ? AND "table_slug" != ? AND "type" = 'link'`,
+      safeBase,
+      safeSlug,
+    );
+    for (const f of inboundLinks) {
+      let opts: FieldOptions = {};
+      try {
+        opts = JSON.parse(f.options_json || '{}') as FieldOptions;
+      } catch {
+        continue;
+      }
+      if (opts.targetTable === safeSlug) {
+        throw new Error(
+          `No se puede eliminar la tabla "${safeSlug}" porque el campo "${f.table_slug}.${f.name}" enlaza hacia ella.`,
+        );
+      }
+    }
+
+    this.store.withTransaction(() => {
+      this.store.dropTable(row.physical_table, true);
+      this.driver.run(
+        `DELETE FROM "_mcp_fields" WHERE "base_id" = ? AND "table_slug" = ?`,
+        safeBase,
+        safeSlug,
+      );
+      this.driver.run(
+        `DELETE FROM "_mcp_views" WHERE "base_id" = ? AND "table_slug" = ?`,
+        safeBase,
+        safeSlug,
+      );
+      this.driver.run(
+        `DELETE FROM "_mcp_comments" WHERE "base_id" = ? AND "table_slug" = ?`,
+        safeBase,
+        safeSlug,
+      );
+      if (this.hasUiPagesTable()) {
+        this.driver.run(
+          `DELETE FROM "_mcp_ui_pages" WHERE "base_id" = ? AND "table_slug" = ?`,
+          safeBase,
+          safeSlug,
+        );
+      }
+      this.driver.run(`DELETE FROM "_mcp_tables" WHERE "id" = ?`, row.id);
+    });
+    this.hub.notifyResourcesListChanged();
+    return { deleted: true, baseId: safeBase, tableSlug: safeSlug };
+  }
 
   private getRawTable(baseId: string, slug: string): RawTableRow {
     const row = this.driver.get<RawTableRow>(
@@ -869,6 +1173,7 @@ export class AirtableEngine {
             dep.field.id,
           );
         }
+        this.cleanupUiPagesForField(baseId, tableSlug, target.name, nextName, now);
       } else if (!isVirtualField(target.type) && updates.unique !== undefined && updates.unique !== target.unique) {
         if (updates.unique) {
           this.createUniqueIndex(rawTable.physical_table, nextName);
@@ -1007,6 +1312,7 @@ export class AirtableEngine {
           view.id,
         );
       }
+      this.cleanupUiPagesForField(baseId, tableSlug, target.name, null, now);
     });
 
     this.hub.notifyResourcesListChanged();
@@ -1270,12 +1576,14 @@ export class AirtableEngine {
         idColumn: 'id',
       });
       if (res.deletedCount > 0) {
+        const deletedIdStr = String(id);
         this.driver.run(
           `DELETE FROM "_mcp_comments" WHERE "base_id" = ? AND "table_slug" = ? AND "row_id" = ?`,
           baseId,
           tableSlug,
-          String(id),
+          deletedIdStr,
         );
+        this.cleanDanglingLinksToRecord(baseId, tableSlug, deletedIdStr);
       }
       const hydrated =
         res.deletedRows.length > 0
@@ -1790,8 +2098,15 @@ export class AirtableEngine {
   }
 
   deleteView(id: string): boolean {
-    const info = this.driver.run(`DELETE FROM "_mcp_views" WHERE "id" = ?`, id);
-    const deleted = Number(info.changes) > 0;
+    const now = new Date().toISOString();
+    const deleted = this.store.withTransaction(() => {
+      const info = this.driver.run(`DELETE FROM "_mcp_views" WHERE "id" = ?`, id);
+      const wasDeleted = Number(info.changes) > 0;
+      if (wasDeleted) {
+        this.cleanupUiPagesForViewDelete(id, now);
+      }
+      return wasDeleted;
+    });
     if (deleted) {
       this.hub.notifyResourcesListChanged();
     }

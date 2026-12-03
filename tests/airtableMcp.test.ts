@@ -495,5 +495,41 @@ describe('Airtable Headless Full MCP Surface & Edge Cases (EGM-B6, EGM-M1, EGM-M
     expect((refreshedAcc.structuredContent as { row: { arr_double: number } }).row.arr_double).toBe(
       1000,
     );
+
+    // at_delete_table falla mientras accounts tiene inbound link desde deals, pero elimina al quitarlo;
+    // sqlite_drop_table sobre tabla física at_* delega en deleteTable y limpia metadatos _mcp_tables.
+    const blockedTableDel = await client.callTool({
+      name: 'at_delete_table',
+      arguments: { baseId: 'crm', table: 'accounts' },
+    });
+    expect(blockedTableDel.isError).toBe(true);
+
+    const schemaBefore = await client.callTool({
+      name: 'at_get_base_schema',
+      arguments: { baseId: 'crm' },
+    });
+    const dealsTable = (schemaBefore.structuredContent as { tables: Array<{ slug: string; physicalTable: string }> }).tables.find(
+      (t) => t.slug === 'deals',
+    )!;
+
+    const dropDealsViaSqlite = await client.callTool({
+      name: 'sqlite_drop_table',
+      arguments: { table: dealsTable.physicalTable },
+    });
+    expect(dropDealsViaSqlite.isError).toBeFalsy();
+    expect((dropDealsViaSqlite.structuredContent as { dropped: boolean }).dropped).toBe(true);
+
+    const delAccounts = await client.callTool({
+      name: 'at_delete_table',
+      arguments: { baseId: 'crm', table: 'accounts' },
+    });
+    expect(delAccounts.isError).toBeFalsy();
+    expect((delAccounts.structuredContent as { deleted: boolean }).deleted).toBe(true);
+
+    const schemaAfter = await client.callTool({
+      name: 'at_get_base_schema',
+      arguments: { baseId: 'crm' },
+    });
+    expect((schemaAfter.structuredContent as { tables: unknown[] }).tables).toHaveLength(0);
   });
 });

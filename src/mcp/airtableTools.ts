@@ -530,6 +530,28 @@ export function attachAirtableSurface(
     },
   );
 
+  mcp.registerTool(
+    'at_delete_table',
+    {
+      title: 'Eliminar Tabla Rica (Airtable)',
+      description:
+        'Elimina una tabla Airtable y sus metadatos en cascada (campos, vistas, comentarios y páginas UI asociadas).',
+      inputSchema: z.object({
+        baseId: z.string().min(1).default('default'),
+        table: z.string().min(1),
+      }),
+      outputSchema: z.object({
+        deleted: z.boolean(),
+        baseId: z.string(),
+        tableSlug: z.string(),
+      }),
+    },
+    async ({ baseId, table }) => {
+      assertPermission(getPrincipal(), 'schema', { baseId, table });
+      return jsonResult(airtable.deleteTable(baseId, table));
+    },
+  );
+
   // =========================================================================
   // Herramientas de Registros Ricos, Lote, Búsqueda, CSV/JSON y Comentarios
   // =========================================================================

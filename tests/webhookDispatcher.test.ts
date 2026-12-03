@@ -15,6 +15,7 @@ vi.mock('node:dns/promises', () => ({
 }));
 
 import {
+  BoundedWebhookQueue,
   deliverWebhook,
   signWebhookPayload,
   validateWebhookUrl,
@@ -183,5 +184,25 @@ describe('webhookDispatcher SSRF & entrega segura (EGM-B2)', () => {
     expect(ok).toBe(false);
     expect(mockDnsLookup).toHaveBeenCalledWith('rebind.example.test', { all: true });
     expect(errors.at(-1)?.message).toMatch(/resolved to restricted address/i);
+  });
+
+  it('BoundedWebhookQueue rechaza nuevas tareas cuando excede maxPending', async () => {
+    const queue = new BoundedWebhookQueue(1, 2);
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const p1 = queue.enqueue(async () => {
+      await gate;
+      return 'one';
+    });
+    const p2 = queue.enqueue(async () => 'two');
+    const p3 = queue.enqueue(async () => 'three');
+    const p4 = queue.enqueue(async () => 'overflow');
+
+    await expect(p4).rejects.toThrow(/maxPending \(2\) reached/i);
+    releaseFirst();
+    await expect(Promise.all([p1, p2, p3])).resolves.toEqual(['one', 'two', 'three']);
   });
 });

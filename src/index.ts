@@ -122,8 +122,28 @@ export function parseCliArgs(
   };
 }
 
+export function assertSafeHttpBindConfig(
+  config: Pick<ServerCliConfig, 'transport' | 'host' | 'apiToken'>,
+  allowUnauthenticatedDev = process.env.ALLOW_UNAUTHENTICATED_DEV === 'true',
+): void {
+  if (config.transport !== 'http') {
+    return;
+  }
+  const normalizedHost = config.host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  const isLoopback =
+    normalizedHost === '127.0.0.1' ||
+    normalizedHost === 'localhost' ||
+    normalizedHost === '::1';
+  if (!isLoopback && !config.apiToken && !allowUnauthenticatedDev) {
+    throw new Error(
+      `Refusing to bind HTTP server to non-loopback host "${config.host}" without MCP_API_TOKEN / --token. Set --token (or MCP_API_TOKEN), bind to 127.0.0.1, or explicitly opt in with ALLOW_UNAUTHENTICATED_DEV=true.`,
+    );
+  }
+}
+
 async function main(): Promise<void> {
   const config = parseCliArgs(process.argv.slice(2));
+  assertSafeHttpBindConfig(config);
 
   const logError = (err: Error) => {
     console.error(`[mcp-sqlite-events] ${err.message}`);

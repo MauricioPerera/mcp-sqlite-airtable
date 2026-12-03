@@ -2,7 +2,7 @@
 
 **Proyecto:** `mcp-sqlite-events-server` (`mcp-sqlite-airtable`)  
 **Protocolo base:** Model Context Protocol (**MCP `2026-07-28`**) + Extensión **SEP-3415 (`io.modelcontextprotocol/events`)** + *fallback* `stateless` `2025`  
-**Superficies expuestas:** **61 herramientas MCP**, **16 recursos/templates**, **API REST OpenAPI 3.1 (`/api/v1/*`)**, **Vistas/Formularios HTMX (`/app/*`)** y **SSE en tiempo real**  
+**Superficies expuestas:** **62 herramientas MCP**, **16 recursos/templates**, **API REST OpenAPI 3.1 (`/api/v1/*`)**, **Vistas/Formularios HTMX (`/app/*`)** y **SSE en tiempo real**  
 **Runtimes:** **Node.js `>= 24.0.0`** (`node:sqlite` WAL en local o VPS Linux) y **Cloudflare Workers + Durable Objects SQLite (`agents` SDK)**
 
 ---
@@ -30,10 +30,10 @@ flowchart TD
     Runtime -->|"Resolve Principal (Bearer SHA-256 / Cookie mcp_ui_session)"| Auth["src/auth (AuthStore + AsyncLocalStorage)"]
     Runtime -->|"/api/v1/*"| Rest["src/api/restApi.ts (OpenAPI 3.1 + SSE)"]
     Runtime -->|"/app/*"| Ui["src/ui (htmxRouter + htmxRenderer + UiStore)"]
-    Runtime -->|"/mcp"| Mcp["src/mcp/createServer.ts (61 Tools, 16 Resources, SEP-3415)"]
+    Runtime -->|"/mcp"| Mcp["src/mcp/createServer.ts (62 Tools, 16 Resources, SEP-3415)"]
 
     Mcp --> AuthTools["auth_* (6) + ui_* (7)"]
-    Mcp --> Airtable["AirtableEngine (34 at_*)"]
+    Mcp --> Airtable["AirtableEngine (35 at_*)"]
     Mcp --> Store["SqliteStoreCore (14 core)"]
     Rest --> Airtable
     Rest --> Store
@@ -84,7 +84,7 @@ sequenceDiagram
 | `src/auth/` | `authTypes.ts`, `authStore.ts`, `authContext.ts` | RBAC fail-closed (`admin`, `read_write`, `read_only`, `custom`), hashes SHA-256 + PBKDF2-SHA256 y `AsyncLocalStorage`. | [src/auth/README.md](../src/auth/README.md) |
 | `src/api/` | `restApi.ts` | API REST `/api/v1/*`, OpenAPI 3.1 dinámico, paginación/filtros/CSV y SSE filtrado sin fuga de cursor. | [src/api/README.md](../src/api/README.md) |
 | `src/ui/` | `uiTypes.ts`, `uiStore.ts`, `htmxRenderer.ts`, `htmxRouter.ts` | Formularios y vistas HTMX (`/app/*`), sesiones `HttpOnly`, CSRF vinculado a sesión, anti-IDOR y rate limiting. | [src/ui/README.md](../src/ui/README.md) |
-| `src/mcp/` | `createServer.ts`, `eventsExtension.ts`, `airtableTools.ts`, `authTools.ts`, `uiTools.ts`, `httpServer.ts` | Registro de 61 tools y 16 recursos MCP, SEP-3415 y transporte HTTP Node endurecido. | [src/mcp/README.md](../src/mcp/README.md) |
+| `src/mcp/` | `createServer.ts`, `eventsExtension.ts`, `airtableTools.ts`, `authTools.ts`, `uiTools.ts`, `httpServer.ts` | Registro de 62 tools y 16 recursos MCP, SEP-3415 y transporte HTTP Node endurecido. | [src/mcp/README.md](../src/mcp/README.md) |
 | `src/client/` | `eventLogClient.ts`, `logWriter.ts`, `cli.ts` | Cliente CLI 100% push (`--mode stream` / `listen`) con reconexión por cursor y salida `pretty`/`jsonl`. | [src/client/README.md](../src/client/README.md) |
 | `src/setup/` | `cloudflareOps.ts`, `uiHtml.ts`, `setupServer.ts`, `cli.ts` | Asistente web local (`127.0.0.1:3456`) para configurar `.dev.vars` y secretos Cloudflare por `stdin`. | [src/setup/README.md](../src/setup/README.md) |
 
@@ -119,15 +119,15 @@ Las tablas creadas vía `AirtableEngine` incluyen `id INTEGER PRIMARY KEY AUTOIN
 
 ---
 
-## 7. Inventario Formal de la Superficie MCP (`61` Herramientas, `16` Recursos)
+## 7. Inventario Formal de la Superficie MCP (`62` Herramientas, `16` Recursos)
 
 ### A. Métodos SEP-3415 (`io.modelcontextprotocol/events`)
 `events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`.
 
-### B. Herramientas MCP (`61` en total)
+### B. Herramientas MCP (`62` en total)
 - **SQLite núcleo (`10`):** `sqlite_create_table`, `sqlite_list_tables`, `sqlite_describe_table`, `sqlite_drop_table`, `sqlite_create_record`, `sqlite_read_records`, `sqlite_get_record`, `sqlite_update_records`, `sqlite_delete_records`, `sqlite_query_readonly`.
 - **Eventos núcleo (`4`):** `events_subscribe`, `events_unsubscribe`, `events_list_subscriptions`, `events_poll`.
-- **Airtable — Bases y Esquema (`8`):** `at_create_base`, `at_list_bases`, `at_get_base_schema`, `at_delete_base`, `at_create_table`, `at_add_field`, `at_update_field`, `at_delete_field`.
+- **Airtable — Bases y Esquema (`9`):** `at_create_base`, `at_list_bases`, `at_get_base_schema`, `at_delete_base`, `at_create_table`, `at_delete_table`, `at_add_field`, `at_update_field`, `at_delete_field`.
 - **Airtable — Registros y Productividad (`11`):** `at_create_record`, `at_read_records`, `at_get_record`, `at_update_record`, `at_delete_record`, `at_upsert_record`, `at_batch_create_records`, `at_batch_update_records`, `at_search_records`, `at_export_table`, `at_import_records`.
 - **Airtable — Comentarios (`3`):** `at_add_comment`, `at_list_comments`, `at_delete_comment`.
 - **Airtable — Vistas (`5`):** `at_create_view`, `at_list_views`, `at_query_view`, `at_update_view`, `at_delete_view`.

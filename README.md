@@ -26,7 +26,7 @@ Funciona como una **alternativa *headless* y web HTMX a Airtable orientada a age
 1. **Bases lógicas y Esquema Rico (Airtable Headless)**:
    - Múltiples bases aisladas (`default`, `crm`, `ops`, etc.) dentro de la misma instancia SQLite.
    - 19 tipos de campo tipados y validados: `text`, `long_text`, `number`, `currency`, `percent`, `checkbox`, `single_select`, `multi_select`, `date`, `datetime`, `email`, `url`, `phone`, `rating`, `json`, `link` (relacional con verificación referencial), `lookup`, `rollup` (`count`, `sum`, `avg`, `min`, `max`, `array_unique`) y `formula` (evaluador AST seguro sin `eval`, sintaxis `{Campo}`).
-   - Evolución transaccional de esquema en vivo (`at_add_field`, `at_update_field` con cascada de renombrado en vistas, `at_delete_field`).
+   - Evolución transaccional de esquema en vivo (`at_add_field`, `at_update_field` con cascada de renombrado en vistas/fórmulas/`_mcp_ui_pages`, `at_delete_field`, `at_delete_table` con protección referencial de `link`, y limpieza automática de enlaces colgantes en `at_delete_record`).
    - **Vistas guardadas** (`grid`, `kanban` con `groupBy`, `list`) observables vía `subscriptions/listen` en `sqlite://views/{viewId}`.
    - **Automatizaciones reactivas** (`at_create_automation`): reglas *trigger → acciones* (`update_record`, `create_record`, `delete_record`, `add_comment`, `webhook` HMAC) con plantillas `{{after.campo}}` y protección anti-bucles por `maxDepth` (por defecto `5`, rango `1..20`).
    - Productividad para el agente: `at_upsert_record`, `at_batch_create_records`, `at_batch_update_records`, `at_search_records`, `at_add_comment` / `at_list_comments` / `at_delete_comment` e importación/exportación `JSON` y `CSV` (`at_export_table` / `at_import_records`).
@@ -121,7 +121,7 @@ Ejemplo de configuración para un cliente MCP por `stdio`:
 
 ---
 
-## Capacidades expuestas (`61` herramientas y `16` recursos/templates)
+## Capacidades expuestas (`62` herramientas y `16` recursos/templates)
 
 ### Herramientas de Esquema y CRUD SQLite (`10`)
 - `sqlite_create_table`: crea tablas con columnas tipadas (`TEXT`, `INTEGER`, `REAL`, `BLOB`, `NUMERIC`), `primaryKey`, `autoIncrement`, `notNull`, `unique` y `defaultValue`.
@@ -161,8 +161,8 @@ Ejemplo de configuración para un cliente MCP por `stdio`:
 - `sqlite://templates`
 - `sqlite://ui/pages` y `sqlite://ui/pages/{slug}`
 
-### Herramientas Airtable Headless (`at_*`, `34` en total)
-- **Bases y Esquema (`8`)**: `at_create_base`, `at_list_bases`, `at_get_base_schema`, `at_delete_base`, `at_create_table`, `at_add_field`, `at_update_field`, `at_delete_field`
+### Herramientas Airtable Headless (`at_*`, `35` en total)
+- **Bases y Esquema (`9`)**: `at_create_base`, `at_list_bases`, `at_get_base_schema`, `at_delete_base`, `at_create_table`, `at_delete_table`, `at_add_field`, `at_update_field`, `at_delete_field`
 - **Registros, Lotes y Datos (`11`)**: `at_create_record`, `at_read_records`, `at_get_record`, `at_update_record`, `at_delete_record`, `at_upsert_record`, `at_batch_create_records`, `at_batch_update_records`, `at_search_records`, `at_export_table`, `at_import_records`
 - **Comentarios (`3`)**: `at_add_comment`, `at_list_comments`, `at_delete_comment`
 - **Vistas (`5`)**: `at_create_view`, `at_list_views`, `at_query_view`, `at_update_view`, `at_delete_view`
@@ -178,10 +178,10 @@ Un agente con permisos `admin` (o el token raíz `MCP_API_TOKEN`) puede emitir B
 - `auth_rotate_user_token`: genera un nuevo token e invalida al instante el anterior.
 - `auth_delete_user`: revoca permanentemente un usuario.
 
-### Vistas y Formularios HTMX gobernados por MCP (`ui_*`, `7` en total — `61` herramientas totales)
+### Vistas y Formularios HTMX gobernados por MCP (`ui_*`, `7` en total — `62` herramientas totales)
 Permite que el agente genere y publique formularios, tablas, tableros Kanban y listas HTML reactivas con HTMX + SSE sobre `/app/:slug` (y `/w/<workspaceId>/app/:slug` en Cloudflare Workers), sin exponer HTML arbitrario ni perder validaciones, fórmulas o automatizaciones:
 - `ui_create_form`: publica formularios tipados (`public_submit` o `authenticated`) con protección CSRF HMAC-SHA256, *honeypot* y `hiddenDefaults` anti-*mass assignment*.
-- `ui_create_page`: publica vistas `table`, `kanban` o `list` con búsqueda en vivo, `forcedFilters` en servidor, restricción granular por página (`allowedUsers` / `allowedRoles`) y actualización en tiempo real vía `hx-ext="sse"`.
+- `ui_create_page`: publica vistas `table`, `kanban` o `list` con edición inline CSP-safe (`<details>` + `hx-patch`), quick-create con inyección automática de defaults desde `forcedFilters`, controles ocultos según RBAC real, paginación y búsqueda `?q=` ampliada hasta `2,000` registros, restricción granular por página (`allowedUsers` / `allowedRoles`) y actualización en tiempo real vía `hx-ext="sse"`.
 - **Login web con sesión `HttpOnly`:** `/app/_login` y `/app/_logout` permiten iniciar sesión en el navegador con **usuario + contraseña** (PBKDF2-SHA256 opcional en `auth_create_user` / `auth_update_user`) o con **token `mcp_u_...`**, manteniendo `/mcp`, `/health` y `/api/v1/*` 100% *Bearer-only*.
 - `ui_list_pages`, `ui_get_page`, `ui_update_page`, `ui_delete_page`, `ui_render_preview` + recursos `sqlite://ui/pages` y `sqlite://ui/pages/{slug}`.
 

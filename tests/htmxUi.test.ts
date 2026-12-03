@@ -6,6 +6,7 @@ import { EventHub } from '../src/events/eventHub.js';
 import { AirtableEngine } from '../src/airtable/airtableEngine.js';
 import { AuthStore } from '../src/auth/authStore.js';
 import { UiStore } from '../src/ui/uiStore.js';
+import { handleUiRequest } from '../src/ui/htmxRouter.js';
 import { startHttpServer } from '../src/mcp/httpServer.js';
 import worker, { AirtableMcpAgent, type Env } from '../src/worker.js';
 import type { DurableObjectStorageLike } from '../src/db/durableObjectSqlDriver.js';
@@ -156,9 +157,9 @@ describe('Vistas y Formularios HTMX gobernados por MCP (ui_* + /app/*)', () => {
     );
     cleanups.push(() => client.close());
 
-    // 1. Verificar 61 tools y 2 nuevos recursos UI
+    // 1. Verificar 62 tools y 2 nuevos recursos UI
     const toolsRes = await client.listTools();
-    expect(toolsRes.tools.length).toBe(61);
+    expect(toolsRes.tools.length).toBe(62);
     const resourcesRes = await client.listResources();
     expect(resourcesRes.resources.some((r) => r.uri === 'sqlite://ui/pages')).toBe(true);
 
@@ -1096,5 +1097,209 @@ describe('Vistas y Formularios HTMX gobernados por MCP (ui_* + /app/*)', () => {
       body: JSON.stringify({ title: 'x'.repeat(270 * 1024) }),
     });
     expect(oversized.status).toBe(413);
+  });
+
+  it('cubre cierre de huecos HTMX UI: edición inline <details>, defaults forcedFilters en quick-create, ocultamiento RBAC, paginación kanban, búsqueda > página 1, redirect _login autenticado y trustProxyHeaders', async () => {
+    const rootToken = 'htmx_gaps_secret_token_1234567890';
+    const hub = new EventHub();
+    const store = new SqliteStore(':memory:', (ev) => hub.publishDbEvent(ev, store.listSubscriptions()));
+    const airtable = new AirtableEngine(store, hub);
+    const authStore = new AuthStore(store.getDriver());
+    const uiStore = new UiStore(store.getDriver());
+    const srv = await startHttpServer({
+      store,
+      hub,
+      airtable,
+      authStore,
+      uiStore,
+      port: 0,
+      apiToken: rootToken,
+    });
+    cleanups.push(async () => {
+      await srv.close();
+      airtable.dispose();
+      store.close();
+    });
+
+    // Crear tabla y 5 filas paginadas (2 en estado open, 3 en review, incluyendo una fuera de página 1)
+    airtable.createTable({
+      slug: 'items',
+      name: 'Items',
+      fields: [
+        { name: 'title', type: 'text', required: true },
+        { name: 'team', type: 'text', required: true },
+        { name: 'status', type: 'single_select', options: { choices: ['open', 'review', 'done'] }, defaultValue: 'open' },
+      ],
+    });
+    for (let i = 1; i <= 5; i++) {
+      airtable.createRecord('default', 'items', {
+        title: i === 5 ? 'Hallazgo Unico Pagina2' : `Item ${i}`,
+        team: 'alpha',
+        status: i <= 2 ? 'open' : 'review',
+      });
+    }
+
+    // Vista table paginada con pageSize=2, forcedFilters eq sobre "team", visibleFields sin "team"
+    uiStore.createPage({
+      slug: 'alpha-items',
+      type: 'table',
+      title: 'Alpha Items',
+      baseId: 'default',
+      table: 'items',
+      accessMode: 'authenticated',
+      visibleFields: ['title', 'status'],
+      forcedFilters: [{ column: 'team', operator: 'eq', value: 'alpha' }],
+      allowCreate: true,
+      allowUpdate: true,
+      allowDelete: true,
+      liveSse: true,
+      pageSize: 2,
+    });
+
+    // Vista kanban con pageSize=2 para comprobar paginador en kanban
+    uiStore.createPage({
+      slug: 'alpha-board',
+      type: 'kanban',
+      title: 'Alpha Board',
+      baseId: 'default',
+      table: 'items',
+      accessMode: 'authenticated',
+      groupBy: 'status',
+      visibleFields: ['title', 'status'],
+      forcedFilters: [{ column: 'team', operator: 'eq', value: 'alpha' }],
+      allowCreate: false,
+      allowUpdate: false,
+      allowDelete: false,
+      liveSse: true,
+      pageSize: 2,
+    });
+
+    // Usuario reader (solo lectura) vs usuario admin
+    const viewerToken = authStore.createUser({
+      name: 'viewer_ui',
+      role: 'custom',
+      permissions: {
+        allowedBases: ['default'],
+        tableRules: [{ table: 'items', actions: ['read'] }],
+      },
+    });
+
+    // 1. Login admin -> GET /app/_login ya autenticado redirige 302 a /app
+    const loginPageRes = await fetch(`${srv.url}/app/_login`);
+    const loginCsrf = extractCsrfFromHtml(await loginPageRes.text());
+    const adminLoginRes = await fetch(`${srv.url}/app/_login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ _csrf: loginCsrf, token: rootToken, next: '/app/alpha-items' }).toString(),
+      redirect: 'manual',
+    });
+    const adminCookie = extractSessionCookie(adminLoginRes);
+
+    const alreadyLoggedRes = await fetch(`${srv.url}/app/_login`, {
+      headers: { Cookie: adminCookie },
+      redirect: 'manual',
+    });
+    expect(alreadyLoggedRes.status).toBe(302);
+    expect(alreadyLoggedRes.headers.get('location')).toBe('/app');
+
+    // 2. Viewer solo ve lectura: sin quick-create, sin editar inline, sin eliminar
+    const viewerRes = await fetch(`${srv.url}/app/alpha-items`, {
+      headers: { Authorization: `Bearer ${viewerToken.token}` },
+    });
+    expect(viewerRes.status).toBe(200);
+    const viewerHtml = await viewerRes.text();
+    expect(viewerHtml).not.toContain('Crear nuevo registro');
+    expect(viewerHtml).not.toContain('hx-patch=');
+    expect(viewerHtml).not.toContain('hx-delete=');
+
+    // 3. Admin ve edición inline <details>/<form hx-patch> (sin JS inline) y quick-create
+    const adminViewRes = await fetch(`${srv.url}/app/alpha-items`, {
+      headers: { Cookie: adminCookie },
+    });
+    const adminHtml = await adminViewRes.text();
+    expect(adminHtml).toContain('<details');
+    expect(adminHtml).toContain('hx-patch="/app/alpha-items/records/');
+    expect(adminHtml).toContain('Crear nuevo registro');
+    const pageCsrf = extractCsrfFromHtml(adminHtml);
+
+    // 4. Quick-create inyecta forcedFilters ('team' = 'alpha') aunque 'team' esté oculto en visibleFields
+    const quickCreateRes = await fetch(`${srv.url}/app/alpha-items/records`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ _csrf: pageCsrf, title: 'Creado Desde Vista', status: 'open' }).toString(),
+    });
+    expect(quickCreateRes.status).toBe(201);
+    const quickHtml = await quickCreateRes.text();
+    expect(quickHtml).toContain('Mostrando 2 de 6 registros');
+
+    // 5. Edición inline PATCH vía formulario form-urlencoded
+    const freshAdminHtml = await (await fetch(`${srv.url}/app/alpha-items`, { headers: { Cookie: adminCookie } })).text();
+    const editCsrf = extractCsrfFromHtml(freshAdminHtml);
+    const createdRow = airtable
+      .readRecords('default', 'items', { filters: [{ column: 'title', operator: 'eq', value: 'Creado Desde Vista' }] })
+      .rows[0];
+    expect(createdRow?.team).toBe('alpha');
+    const inlinePatchRes = await fetch(`${srv.url}/app/alpha-items/records/${createdRow.id}`, {
+      method: 'PATCH',
+      headers: { Cookie: adminCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ _csrf: editCsrf, title: 'Editado Inline', status: 'done' }).toString(),
+    });
+    expect(inlinePatchRes.status).toBe(200);
+    const updatedRow = airtable.getRecord('default', 'items', createdRow.id as number)!;
+    expect(updatedRow.title).toBe('Editado Inline');
+    expect(updatedRow.status).toBe('done');
+
+    // 6. Búsqueda ?q= encuentra filas que estaban más allá de pageSize=2
+    const searchRes = await fetch(`${srv.url}/app/alpha-items/fragment?q=${encodeURIComponent('Hallazgo Unico')}`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(searchRes.status).toBe(200);
+    expect(await searchRes.text()).toContain('Hallazgo Unico Pagina2');
+
+    // 7. Vista Kanban renderiza paginador cuando total > pageSize
+    const kanbanRes = await fetch(`${srv.url}/app/alpha-board`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(kanbanRes.status).toBe(200);
+    const kanbanHtml = await kanbanRes.text();
+    expect(kanbanHtml).toContain('Mostrando 2 de');
+
+    // 8. trustProxyHeaders=false ignora X-Forwarded-For falso en bucket de rate limit
+    uiStore.createForm({
+      slug: 'open-feedback',
+      title: 'Open Feedback',
+      baseId: 'default',
+      table: 'items',
+      accessMode: 'public_submit',
+      fields: [{ name: 'title', type: 'text', required: true }],
+      hiddenDefaults: { team: 'beta', status: 'open' },
+      honeypot: true,
+    });
+    let lastUntrustedStatus = 200;
+    for (let i = 0; i < 32; i++) {
+      const formRes = await handleUiRequest(
+        new Request(`http://localhost/app/open-feedback/records`, {
+          method: 'POST',
+          headers: {
+            Origin: 'http://localhost',
+            'x-forwarded-for': `203.0.113.${i + 1}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ _csrf: 'bad-csrf-just-check-rate' }),
+        }),
+        {
+          uiStore,
+          store,
+          airtable,
+          hub,
+          authStore,
+          principal: null,
+          clientIp: '198.51.100.77',
+          trustProxyHeaders: false,
+        },
+      );
+      lastUntrustedStatus = formRes.status;
+    }
+    expect(lastUntrustedStatus).toBe(429);
   });
 });
