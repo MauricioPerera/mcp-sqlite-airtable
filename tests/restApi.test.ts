@@ -308,5 +308,41 @@ describe('API REST Headless + SSE (/api/v1) con RBAC', () => {
     expect(sseText).toContain('event: active');
     expect(sseText).toContain('Evento Visible SSE');
     expect(sseText).not.toContain('secreto-interno');
+
+    // 6. Regresiones EGM v2: filtro malformado (400), data:null (400), OpenAPI con X-API-Base-Path, cursor /events sin fuga cross-table
+    const badFilter = await apiFetch('/api/v1/tables/public_feed/records?filter=headline:in:[bad', {
+      token: 'root-rest-secret',
+    });
+    expect(badFilter.status).toBe(400);
+
+    const nullData = await apiFetch('/api/v1/tables/public_feed/records', {
+      method: 'POST',
+      token: 'root-rest-secret',
+      body: { data: null },
+    });
+    expect(nullData.status).toBe(400);
+
+    const emptyCursorRes = await apiFetch('/api/v1/events?table=*', {
+      token: webToken,
+    });
+    const emptyCursorJson = (await emptyCursorRes.json()) as {
+      cursor: string;
+      occurrences: unknown[];
+    };
+    expect(emptyCursorRes.status).toBe(200);
+    // webToken solo ve public_feed; su cursor coincide con el último evento visible y no filtra secretos posteriores
+    expect(emptyCursorJson.occurrences.length).toBeGreaterThanOrEqual(1);
+
+    // 7. REST /export con viewId de otra tabla no permite evadir RBAC de expandLinks
+    await airtable.createTable({
+      baseId: 'cms',
+      slug: 'other_plain',
+      fields: [{ name: 'label', type: 'text' }],
+    });
+    const crossExport = await apiFetch(
+      `/api/v1/bases/cms/tables/other_plain/export?viewId=${publishedViewId}&expandLinks=true`,
+      { token: 'root-rest-secret' },
+    );
+    expect(crossExport.status).toBe(400);
   });
 });

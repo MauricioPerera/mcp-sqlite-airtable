@@ -571,4 +571,74 @@ describe('Cloudflare Worker (AirtableMcpAgent + createMcpHandler + DurableObject
     );
     expect(restBetaDenied.status).toBe(401);
   });
+
+  it('aplica ALLOWED_HOSTNAMES a todas las rutas, rechaza X-Workspace-Id en /app y no provisiona DO vacío al sondear /w/ghost/app', async () => {
+    const { env, workspaces, mcpPost } = createWorkerHarness({
+      MCP_API_TOKEN: 'worker-secret',
+      ALLOWED_HOSTNAMES: 'worker.example.com',
+    });
+
+    // Host no permitido en /app y /api/v1 -> 403 antes de despertar el DO
+    const badHostApp = await worker.fetch(
+      new Request('https://evil.example.com/app/_login'),
+      env,
+    );
+    expect(badHostApp.status).toBe(403);
+
+    const badHostApi = await worker.fetch(
+      new Request('https://evil.example.com/api/v1/me', {
+        headers: { Authorization: 'Bearer worker-secret' },
+      }),
+      env,
+    );
+    expect(badHostApi.status).toBe(403);
+
+    // X-Workspace-Id en /app -> 400
+    const xwsOnApp = await worker.fetch(
+      new Request('https://worker.example.com/app/_login', {
+        headers: { 'X-Workspace-Id': 'alpha' },
+      }),
+      env,
+    );
+    expect(xwsOnApp.status).toBe(400);
+
+    // Sondeo anónimo a /w/ghost-ws/app/demo devuelve 404 sin crear tablas ni estado en sqlite
+    const probeGhost = await worker.fetch(
+      new Request('https://worker.example.com/w/ghost-ws/app/demo'),
+      env,
+    );
+    expect(probeGhost.status).toBe(404);
+    const ghostEntry = workspaces.get('ghost-ws');
+    expect(ghostEntry).toBeDefined();
+    const ghostTables = ghostEntry!.db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_mcp_ui_pages'`)
+      .all();
+    expect(ghostTables.length).toBe(0);
+
+    // Bearer mcp_u_... falso en workspace nuevo tampoco provisiona DO SQLite
+    const bogusUserProbe = await worker.fetch(
+      new Request('https://worker.example.com/w/ghost-token-ws/health', {
+        headers: { Authorization: 'Bearer mcp_u_forgedtoken123' },
+      }),
+      env,
+    );
+    expect(bogusUserProbe.status).toBe(401);
+    const ghostTokenTables = workspaces
+      .get('ghost-token-ws')!
+      .db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_mcp_users'`)
+      .all();
+    expect(ghostTokenTables.length).toBe(0);
+
+    // OpenAPI bajo /w/alpha/api/v1/openapi.json refleja el path del workspace
+    await mcpPost('/w/alpha/mcp', 'server/discover', {}, { Authorization: 'Bearer worker-secret' });
+    const openapiRes = await worker.fetch(
+      new Request('https://worker.example.com/w/alpha/api/v1/openapi.json', {
+        headers: { Authorization: 'Bearer worker-secret' },
+      }),
+      env,
+    );
+    expect(openapiRes.status).toBe(200);
+    const spec = (await openapiRes.json()) as { servers: Array<{ url: string }> };
+    expect(spec.servers[0].url).toBe('https://worker.example.com/w/alpha/api/v1');
+  });
 });

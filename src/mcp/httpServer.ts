@@ -58,6 +58,9 @@ async function forwardNodeToWebHandler(
   try {
     const headers = new Headers();
     for (const [key, val] of Object.entries(req.headers)) {
+      const lowerKey = key.toLowerCase();
+      // Strip internal path-override headers from external callers
+      if (lowerKey === 'x-ui-base-path' || lowerKey === 'x-api-base-path') continue;
       if (typeof val === 'string') {
         headers.set(key, val);
       } else if (Array.isArray(val)) {
@@ -74,8 +77,16 @@ async function forwardNodeToWebHandler(
 
     const webRes = await handler(webReq);
 
+    const setCookies = (
+      webRes.headers as unknown as { getSetCookie?: () => string[] }
+    ).getSetCookie?.() ?? [];
+    if (setCookies.length > 0) {
+      res.setHeader('set-cookie', setCookies);
+    }
     webRes.headers.forEach((value, key) => {
-      if (key.toLowerCase() === 'transfer-encoding') return;
+      const lowerKey = key.toLowerCase();
+      if (lowerKey === 'transfer-encoding') return;
+      if (lowerKey === 'set-cookie' && setCookies.length > 0) return;
       res.setHeader(key, value);
     });
     res.statusCode = webRes.status;
@@ -282,7 +293,7 @@ export async function startHttpServer(
           : {}),
         'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
         'Access-Control-Allow-Headers':
-          'Content-Type, Authorization, Mcp-Session-Id, Last-Event-ID, Accept, Mcp-Protocol-Version',
+          'Content-Type, Authorization, Mcp-Session-Id, Last-Event-ID, Accept, Mcp-Protocol-Version, Mcp-Method, Mcp-Name, X-CSRF-Token',
         'Access-Control-Expose-Headers': 'Mcp-Session-Id, Mcp-Protocol-Version',
         'Access-Control-Max-Age': '86400',
       });
@@ -348,6 +359,9 @@ export async function startHttpServer(
     }
 
     if (isUiRoute) {
+      const rootSecretFp = options.apiToken
+        ? createHash('sha256').update(options.apiToken, 'utf8').digest('hex')
+        : undefined;
       void forwardNodeToWebHandler(req, res, reqUrl, (webReq) =>
         handleUiRequest(webReq, {
           uiStore,
@@ -358,6 +372,7 @@ export async function startHttpServer(
           principal,
           verifyRootToken: (token) =>
             Boolean(options.apiToken && constantTimeTokenMatch(token, options.apiToken)),
+          getRootSecretFingerprint: () => rootSecretFp,
         }),
       ).catch((err) => {
         options.onError?.(err instanceof Error ? err : new Error(String(err)));
@@ -410,7 +425,15 @@ export async function startHttpServer(
     }
 
     if (reqUrl.pathname === '/mcp') {
-      void runWithPrincipal(effectivePrincipal, () => nodeMcpHandler(req, res));
+      void runWithPrincipal(effectivePrincipal, () => nodeMcpHandler(req, res)).catch((err) => {
+        options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+        }
+        if (!res.writableEnded) {
+          res.end(JSON.stringify({ ok: false, error: 'InternalError' }));
+        }
+      });
       return;
     }
 

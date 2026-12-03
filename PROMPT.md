@@ -21,12 +21,14 @@ Eres el **agente ingeniero y operador de infraestructura**. **Ejecuta directamen
 
 - **Protocolo y Runtime:** MCP **`2026-07-28`** sobre **Cloudflare Workers + Durable Objects SQLite (`AirtableMcpAgent`)** y **Node.js `>= 24.0.0` (`node:sqlite` WAL)**.
 - **Aislamiento estricto por workspace:** `/w/<workspaceId>/mcp`, `/w/<workspaceId>/health` y `/w/<workspaceId>/api/v1/*` (`[A-Za-z0-9_-]{1,64}`).
-- **54 herramientas MCP:**
-  - `10` SQLite CRUD + esquema + `sqlite_query_readonly` (con guardia SQL anti-CTEs mutantes y bloqueo de `_mcp_*` / `_cf_*`).
+- **61 herramientas MCP:**
+  - `10` SQLite CRUD + esquema + `sqlite_query_readonly` (con guardia SQL anti-CTEs mutantes, detección de subconsultas/JOINs/CTEs calificados y bloqueo de `_mcp_*` / `_cf_*`).
   - `4` eventos/suscripciones push (`events_subscribe`, `events_unsubscribe`, `events_list_subscriptions`, `events_poll`) + `events/stream` (SEP-3415 SSE) + `subscriptions/listen` (`2026-07-28`) + webhooks `HMAC-SHA256` anti-SSRF.
-  - `34` **Airtable Headless (`at_*`)**: bases, `19` tipos (`link`, `lookup`, `rollup`, `formula`, `single_select`, `multi_select`, etc.), vistas (`grid`, `kanban`, `list`), automatizaciones reactivas, comentarios, batch/upsert, JSON/CSV y `3` plantillas (`crm`, `kanban`, `inventory`).
-  - `6` **RBAC multi-agente (`auth_*`)**: `auth_whoami`, `auth_create_user`, `auth_list_users`, `auth_update_user`, `auth_rotate_user_token`, `auth_delete_user`. Tokens `mcp_u_*` guardados únicamente como hash SHA-256 en `_mcp_users`.
+  - `34` **Airtable Headless (`at_*`)**: bases, `19` tipos (`link`, `lookup`, `rollup`, `formula`, `single_select`, `multi_select`, etc.), vistas (`grid`, `kanban`, `list`), automatizaciones reactivas, comentarios, batch/upsert, JSON/CSV seguro (`CWE-1236`) y `3` plantillas (`crm`, `kanban`, `inventory`).
+  - `6` **RBAC multi-agente (`auth_*`)**: `auth_whoami`, `auth_create_user`, `auth_list_users`, `auth_update_user`, `auth_rotate_user_token`, `auth_delete_user`. Tokens `mcp_u_*` guardados únicamente como hash SHA-256 en `_mcp_users` y contraseñas web opcionales con `PBKDF2-SHA256` (`100,000` iteraciones).
+  - `7` **Vistas y Formularios HTMX (`ui_*`)**: `ui_create_form`, `ui_create_page`, `ui_list_pages`, `ui_get_page`, `ui_update_page`, `ui_delete_page`, `ui_render_preview` + recursos `sqlite://ui/pages` y `sqlite://ui/pages/{slug}` (`16` recursos/templates en total).
 - **API REST Headless + SSE (`/api/v1/*`):** `/openapi.json` (`3.1.0`), `/me`, `/bases/.../tables/.../records`, `/export?format=csv|json`, `/views/:viewId/records`, `/tables/:table/records` y `/events/stream`.
+- **Web HTMX + SSE en vivo (`/app/*` y `/w/<workspaceId>/app/*`):** formularios públicos/autenticados, tablas, tableros Kanban y listas con sesión web `HttpOnly` (`/app/_login`, `/app/_logout`), `allowedUsers`/`allowedRoles`, CSRF vinculado a sesión y SSE reactivo.
 
 ---
 
@@ -36,7 +38,7 @@ Inspecciona el mensaje del usuario y el directorio actual antes de lanzar comand
 
 - **Flujo A — Ya desplegó en Cloudflare con el botón de 1 clic** (el usuario ya tiene una URL `https://<worker>.workers.dev` o acaba de usar `https://deploy.workers.cloudflare.com/?url=https://github.com/MauricioPerera/mcp-sqlite-airtable`): salta el despliegue inicial, verifica `/health`, configura su cliente MCP, diseña el esquema, crea usuarios RBAC y conecta su web headless.
 - **Flujo B — Desplegar en Cloudflare desde cero**: clona el repo (`https://github.com/MauricioPerera/mcp-sqlite-airtable.git`), instala dependencias, gestiona credenciales de forma segura (`npm run cf:setup` o `cf auth login` + `wrangler deploy` / `cf deploy`), verifica con E2E real y continúa con MCP, RBAC y web headless.
-- **Flujo C — Ejecución local en Node.js 24+ sin Cloudflare**: compila con `npm run build`, arranca HTTP (`--transport http`) o `stdio`, verifica `/health` y continúa con esquema, RBAC y web headless.
+- **Flujo C — Ejecución en Node.js 24+ (local o VPS Linux con `systemd` + proxy Nginx TLS)**: compila con `npm run build`, arranca HTTP (`--transport http` con `--allowed-hosts` si va detrás de dominio) o `stdio`, verifica `/health` y continúa con esquema, RBAC, UI HTMX `/app/*` y web headless.
 
 ---
 
@@ -154,8 +156,9 @@ Aplica el **principio de mínimo privilegio**: nunca entregues `MCP_API_TOKEN` a
 
 Ejemplos canónicos con **`auth_create_user`**:
 
+1. **Agente lector acotado a tablas específicas:**
+
 ```json
-// 1) Agente lector acotado a tablas específicas
 {
   "name": "agente-lector",
   "role": "read_only",
@@ -166,8 +169,9 @@ Ejemplos canónicos con **`auth_create_user`**:
 }
 ```
 
+2. **Agente editor con reglas por tabla (`role="custom"`):**
+
 ```json
-// 2) Agente editor con reglas por tabla (role="custom")
 {
   "name": "agente-ventas",
   "role": "custom",
@@ -183,8 +187,9 @@ Ejemplos canónicos con **`auth_create_user`**:
 }
 ```
 
+3. **Token dedicado solo lectura para web headless / BFF:**
+
 ```json
-// 3) Token dedicado solo lectura para web headless / BFF
 {
   "name": "web-headless",
   "role": "read_only",
@@ -198,10 +203,10 @@ Entrega cada `token` (`mcp_u_...`) mediante canal seguro o variable de entorno l
 
 ---
 
-### 6. Integración de web headless / frontend (`/api/v1/*` + SSE)
+### 6. Integración de web headless (`/api/v1/*` + SSE) o UI HTMX integrada (`/app/*` + `ui_*`)
 
-1. Consulta el contrato vivo en:
-   `GET https://<mi-worker>.workers.dev/w/<workspace>/api/v1/openapi.json`
+1. Para web externa/BFF, consulta el contrato vivo:
+   `GET https://<mi-worker>.workers.dev/w/<workspace>/api/v1/openapi.json` (o `https://<mi-dominio>/api/v1/openapi.json` en VPS/Node).
 2. Genera la capa cliente en el proyecto destino usando filtros, ordenamiento y expansión de enlaces:
    ```ts
    const res = await fetch(
@@ -209,7 +214,7 @@ Entrega cada `token` (`mcp_u_...`) mediante canal seguro o variable de entorno l
      { headers: { Authorization: `Bearer ${READ_TOKEN}` } },
    );
    ```
-3. Si necesita actualización en vivo sin polling, conecta SSE a `GET /w/<workspace>/api/v1/events/stream?table=*` (filtra eventos automáticamente según el RBAC del token).
+3. Si necesitas vistas rápidas servidas directamente desde el servidor con HTMX + SSE sin construir otro frontend, crea formularios (`ui_create_form`) o tablas/Kanban/listas (`ui_create_page`) bajo `/app/:slug` (y `/w/<workspace>/app/:slug` en Workers), protegiendo las vistas privadas con `accessMode: "authenticated"`, `allowedUsers`/`allowedRoles` y usuarios web con `password` (`PBKDF2-SHA256`) en `/app/_login`.
 4. Si una SPA del navegador consume directamente el Worker, recuerda configurar `ALLOWED_ORIGINS` con el origen exacto (`https://mi-sitio.com`, evitando `*` en producción) y mantener cualquier token con permisos de escritura exclusivamente detrás de un BFF/servidor.
 
 ---

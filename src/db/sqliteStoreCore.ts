@@ -1060,6 +1060,9 @@ export class SqliteStoreCore {
     const matched: DbEventRecord[] = [];
     let scanSeq = afterSeq;
     let hasMore = false;
+    let truncated = false;
+    let scannedRows = 0;
+    const MAX_SCAN_ROWS = 10_000;
     const batchSize = 200;
 
     const sql =
@@ -1079,6 +1082,7 @@ export class SqliteStoreCore {
 
       for (const raw of rawBatch) {
         scanSeq = Number(raw.seq);
+        scannedRows++;
         const parsed = this.parseEventRow(raw);
         if (matchesEventSubscription(filterSpec, parsed)) {
           if (matched.length < limit) {
@@ -1088,15 +1092,24 @@ export class SqliteStoreCore {
             break;
           }
         }
+        if (scannedRows >= MAX_SCAN_ROWS) {
+          truncated = rawBatch.length === batchSize;
+          hasMore = truncated;
+          break;
+        }
       }
 
-      if (hasMore || rawBatch.length < batchSize) {
+      if (hasMore || truncated || rawBatch.length < batchSize) {
         break;
       }
     }
 
     const latestReturnedSeq =
-      matched.length > 0 ? matched[matched.length - 1].seq : afterSeq;
+      matched.length > 0
+        ? matched[matched.length - 1].seq
+        : truncated
+          ? scanSeq
+          : afterSeq;
 
     if (options.subscriptionId && options.ack !== false && latestReturnedSeq > afterSeq) {
       this.driver.run(
@@ -1112,7 +1125,7 @@ export class SqliteStoreCore {
       occurrences: matched.map((e) => toEventOccurrence(e)),
       cursor: encodeCursor(latestReturnedSeq),
       hasMore,
-      truncated: false,
+      truncated,
     };
   }
 

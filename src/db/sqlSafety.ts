@@ -526,7 +526,7 @@ export function extractSqlReferencedTables(sql: string): string[] {
         }
       }
       if (effective[i]?.type === 'word' && effective[i].value.toLowerCase() === 'as') {
-        cteNames.add(nameTok.value);
+        cteNames.add(nameTok.value.toLowerCase());
         i++;
         if (effective[i]?.type === 'word' && (effective[i].value.toLowerCase() === 'materialized' || effective[i].value.toLowerCase() === 'not')) {
           while (i < effective.length && !(effective[i].type === 'punct' && effective[i].value === '(')) {
@@ -553,7 +553,9 @@ export function extractSqlReferencedTables(sql: string): string[] {
 
   const referenced = new Set<string>();
 
-  const readTableIdent = (startIdx: number): { name?: string; nextIdx: number } => {
+  const readTableIdent = (
+    startIdx: number,
+  ): { name?: string; schemaQualified?: boolean; nextIdx: number } => {
     const t0 = effective[startIdx];
     if (!t0) return { nextIdx: startIdx };
     if (t0.type === 'punct' && t0.value === '(') {
@@ -562,16 +564,55 @@ export function extractSqlReferencedTables(sql: string): string[] {
     if (t0.type !== 'word' && t0.type !== 'quoted_ident' && t0.type !== 'string') {
       return { nextIdx: startIdx };
     }
-    // schema.table -> take table name
+    // schema.table -> reject non-main schemas and flag schema qualification so CTEs cannot shadow real tables
     if (
       effective[startIdx + 1]?.type === 'punct' &&
       effective[startIdx + 1].value === '.' &&
       effective[startIdx + 2] &&
       (effective[startIdx + 2].type === 'word' || effective[startIdx + 2].type === 'quoted_ident')
     ) {
-      return { name: effective[startIdx + 2].value, nextIdx: startIdx + 3 };
+      const schemaName = t0.value.toLowerCase();
+      if (schemaName !== 'main' && schemaName !== 'temp') {
+        throw new Error(`Schema "${t0.value}" is not allowed in read-only SQL queries.`);
+      }
+      return {
+        name: effective[startIdx + 2].value,
+        schemaQualified: true,
+        nextIdx: startIdx + 3,
+      };
     }
-    return { name: t0.value, nextIdx: startIdx + 1 };
+    return { name: t0.value, schemaQualified: false, nextIdx: startIdx + 1 };
+  };
+
+  const skipParenBlock = (openIdx: number): number => {
+    let depth = 1;
+    let p = openIdx + 1;
+    while (p < effective.length && depth > 0) {
+      if (effective[p].type === 'punct' && effective[p].value === '(') depth++;
+      else if (effective[p].type === 'punct' && effective[p].value === ')') depth--;
+      p++;
+    }
+    return p;
+  };
+
+  const FROM_ARG_FUNCS = new Set(['trim', 'extract', 'substring', 'overlay', 'position']);
+  const isInsideFromArgFunction = (fromIdx: number): boolean => {
+    let balance = 0;
+    for (let j = fromIdx - 1; j >= 0; j--) {
+      const prev = effective[j];
+      if (prev.type === 'punct' && prev.value === ')') {
+        balance++;
+      } else if (prev.type === 'punct' && prev.value === '(') {
+        if (balance === 0) {
+          const fnTok = effective[j - 1];
+          return Boolean(
+            fnTok && fnTok.type === 'word' && FROM_ARG_FUNCS.has(fnTok.value.toLowerCase()),
+          );
+        }
+        balance--;
+      }
+    }
+    return false;
   };
 
   for (let i = 0; i < effective.length; i++) {
@@ -597,42 +638,161 @@ export function extractSqlReferencedTables(sql: string): string[] {
 
     if (lower === 'join') {
       const parsed = readTableIdent(i + 1);
-      if (parsed.name && !cteNames.has(parsed.name)) {
+      const isTableValuedFunc =
+        effective[parsed.nextIdx]?.type === 'punct' && effective[parsed.nextIdx].value === '(';
+      if (
+        parsed.name &&
+        !isTableValuedFunc &&
+        (parsed.schemaQualified || !cteNames.has(parsed.name.toLowerCase()))
+      ) {
         referenced.add(parsed.name);
       }
       continue;
     }
 
     if (lower === 'from') {
-      // Skip TRIM(x FROM y) / EXTRACT(... FROM col): detect if directly inside a function call or non-subquery FROM
+      if (isInsideFromArgFunction(i)) {
+        continue;
+      }
+      const JOIN_KEYWORDS = new Set(['join', 'inner', 'left', 'right', 'full', 'outer', 'cross', 'natural']);
+      const CLAUSE_END_WORDS = new Set([
+        'where',
+        'group',
+        'having',
+        'order',
+        'limit',
+        'offset',
+        'window',
+        'values',
+        'set',
+        'union',
+        'intersect',
+        'except',
+        'returning',
+      ]);
       let idx = i + 1;
+      let sawJoinConstraint = false;
+
       while (idx < effective.length) {
         const cur = effective[idx];
         if (cur.type === 'punct' && (cur.value === ')' || cur.value === ';')) break;
-        if (cur.type === 'word' && FROM_STOP_WORDS.has(cur.value.toLowerCase())) break;
+        if (cur.type === 'word' && CLAUSE_END_WORDS.has(cur.value.toLowerCase())) break;
 
         if (cur.type === 'punct' && cur.value === '(') {
-          // Subquery inside FROM: let the outer loop inspect tokens inside it
-          break;
+          // Skip balanced subquery parens; outer loop still inspects inside it
+          idx = skipParenBlock(idx);
+        } else {
+          const parsed = readTableIdent(idx);
+          const isTableValuedFunc =
+            effective[parsed.nextIdx]?.type === 'punct' && effective[parsed.nextIdx].value === '(';
+          if (
+            parsed.name &&
+            !isTableValuedFunc &&
+            (parsed.schemaQualified || !cteNames.has(parsed.name.toLowerCase()))
+          ) {
+            referenced.add(parsed.name);
+          }
+          idx = parsed.nextIdx > idx ? parsed.nextIdx : idx + 1;
+          // Skip table-valued function arguments e.g. FROM json_each('[1]'), other_table
+          if (effective[idx]?.type === 'punct' && effective[idx].value === '(') {
+            idx = skipParenBlock(idx);
+          }
         }
-        const parsed = readTableIdent(idx);
-        if (parsed.name && !cteNames.has(parsed.name)) {
-          referenced.add(parsed.name);
-        }
-        idx = parsed.nextIdx > idx ? parsed.nextIdx : idx + 1;
 
-        // Skip optional alias ([AS] alias) until ',' or stop keyword
+        // Skip optional alias ([AS] alias)
         if (effective[idx]?.type === 'word' && effective[idx].value.toLowerCase() === 'as') {
           idx += 2;
         } else if (
           effective[idx]?.type === 'word' &&
-          !FROM_STOP_WORDS.has(effective[idx].value.toLowerCase())
+          !FROM_STOP_WORDS.has(effective[idx].value.toLowerCase()) &&
+          !JOIN_KEYWORDS.has(effective[idx].value.toLowerCase()) &&
+          effective[idx].value.toLowerCase() !== 'not' &&
+          effective[idx].value.toLowerCase() !== 'indexed'
         ) {
           idx += 1;
         }
+
+        // Skip SQLite optional NOT INDEXED / INDEXED BY <index_name>
+        if (
+          effective[idx]?.type === 'word' &&
+          effective[idx].value.toLowerCase() === 'not' &&
+          effective[idx + 1]?.type === 'word' &&
+          effective[idx + 1].value.toLowerCase() === 'indexed'
+        ) {
+          idx += 2;
+        } else if (
+          effective[idx]?.type === 'word' &&
+          effective[idx].value.toLowerCase() === 'indexed' &&
+          effective[idx + 1]?.type === 'word' &&
+          effective[idx + 1].value.toLowerCase() === 'by' &&
+          effective[idx + 2]
+        ) {
+          idx += 3;
+        }
+
+        // Skip optional JOIN constraint: USING (...) or ON <expr>
+        if (sawJoinConstraint && effective[idx]?.type === 'word') {
+          const kw = effective[idx].value.toLowerCase();
+          if (kw === 'using') {
+            idx++;
+            if (effective[idx]?.type === 'punct' && effective[idx].value === '(') {
+              idx = skipParenBlock(idx);
+            }
+          } else if (kw === 'on') {
+            idx++;
+            let onDepth = 0;
+            while (idx < effective.length) {
+              const t = effective[idx];
+              if (t.type === 'punct') {
+                if (t.value === '(') {
+                  onDepth++;
+                } else if (t.value === ')') {
+                  if (onDepth === 0) break;
+                  onDepth--;
+                } else if (onDepth === 0 && (t.value === ';' || t.value === ',')) {
+                  break;
+                }
+              } else if (onDepth === 0 && t.type === 'word') {
+                const wl = t.value.toLowerCase();
+                if (CLAUSE_END_WORDS.has(wl) || JOIN_KEYWORDS.has(wl)) {
+                  break;
+                }
+              }
+              idx++;
+            }
+          }
+        }
+
         if (effective[idx]?.type === 'punct' && effective[idx].value === ',') {
+          sawJoinConstraint = false;
           idx++;
           continue;
+        }
+
+        if (
+          effective[idx]?.type === 'word' &&
+          JOIN_KEYWORDS.has(effective[idx].value.toLowerCase())
+        ) {
+          while (
+            idx < effective.length &&
+            effective[idx].type === 'word' &&
+            JOIN_KEYWORDS.has(effective[idx].value.toLowerCase())
+          ) {
+            const w = effective[idx].value.toLowerCase();
+            idx++;
+            if (w === 'join') break;
+          }
+          sawJoinConstraint = true;
+          continue;
+        }
+
+        const nextTok = effective[idx];
+        if (
+          nextTok &&
+          !(nextTok.type === 'punct' && (nextTok.value === ')' || nextTok.value === ';')) &&
+          !(nextTok.type === 'word' && CLAUSE_END_WORDS.has(nextTok.value.toLowerCase()))
+        ) {
+          throw new Error('Ambiguous or unsupported FROM clause in read-only SQL query.');
         }
         break;
       }

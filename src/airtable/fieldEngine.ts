@@ -490,8 +490,10 @@ export function hydrateRecords(
 
 function escapeCsvCell(value: unknown): string {
   if (value === null || value === undefined) return '';
-  const str =
+  const raw =
     typeof value === 'object' ? JSON.stringify(value) : String(value);
+  // Neutralize spreadsheet formula injection (CWE-1236)
+  const str = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

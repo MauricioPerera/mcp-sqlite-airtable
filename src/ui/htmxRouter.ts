@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { isVirtualField } from '../airtable/fieldEngine.js';
 import type { AirtableFieldDefinition, AirtableTable } from '../airtable/types.js';
 import {
@@ -25,6 +25,62 @@ const BASE_PATH_HEADER_RE = /^(?:\/w\/[A-Za-z0-9_-]{1,64})?\/app$/;
 const CSRF_BUCKET_MS = 3_600_000;
 const SESSION_COOKIE_NAME = 'mcp_ui_session';
 const SESSION_TTL_SECONDS = 86_400;
+const MAX_RATE_BUCKET_KEYS = 2_000;
+
+export class UiHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly title?: string,
+  ) {
+    super(message);
+    this.name = 'UiHttpError';
+  }
+}
+
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+
+const uiRateBuckets = new Map<string, RateBucket>();
+
+function getRateClientKey(request: Request, scope: string): string {
+  const ip =
+    request.headers.get('cf-connecting-ip')?.trim() ||
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'local';
+  return `${scope}:${ip}`;
+}
+
+function checkRateLimitCount(key: string, maxCount: number, now = Date.now()): boolean {
+  const existing = uiRateBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    return true;
+  }
+  return existing.count < maxCount;
+}
+
+function recordRateLimitHit(key: string, windowMs: number, now = Date.now()): void {
+  if (uiRateBuckets.size >= MAX_RATE_BUCKET_KEYS) {
+    for (const [k, v] of uiRateBuckets) {
+      if (v.resetAt <= now) {
+        uiRateBuckets.delete(k);
+      }
+      if (uiRateBuckets.size < MAX_RATE_BUCKET_KEYS) break;
+    }
+    if (uiRateBuckets.size >= MAX_RATE_BUCKET_KEYS) {
+      const oldest = uiRateBuckets.keys().next().value;
+      if (oldest !== undefined) uiRateBuckets.delete(oldest);
+    }
+  }
+  const existing = uiRateBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    uiRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+  } else {
+    existing.count += 1;
+  }
+}
 
 const SECURITY_HEADERS: Record<string, string> = {
   'content-security-policy':
@@ -59,9 +115,14 @@ function escapeBasic(raw: string): string {
     .replace(/"/g, '&quot;');
 }
 
-export function createCsrfToken(secret: string, slug: string, nowMs = Date.now()): string {
+export function createCsrfToken(
+  secret: string,
+  slug: string,
+  nowMs = Date.now(),
+  binding = 'anon',
+): string {
   const bucket = Math.floor(nowMs / CSRF_BUCKET_MS);
-  const sig = createHmac('sha256', secret).update(`${slug}:${bucket}`).digest('hex');
+  const sig = createHmac('sha256', secret).update(`${slug}:${binding}:${bucket}`).digest('hex');
   return `${bucket}.${sig}`;
 }
 
@@ -70,6 +131,7 @@ export function verifyCsrfToken(
   slug: string,
   token: string | undefined,
   nowMs = Date.now(),
+  binding = 'anon',
 ): boolean {
   if (!token) return false;
   const dot = token.indexOf('.');
@@ -84,12 +146,33 @@ export function verifyCsrfToken(
   if (bucket !== currentBucket && bucket !== currentBucket - 1) {
     return false;
   }
-  const expectedBuf = createHmac('sha256', secret).update(`${slug}:${bucket}`).digest();
+  const expectedBuf = createHmac('sha256', secret).update(`${slug}:${binding}:${bucket}`).digest();
   const actualBuf = Buffer.from(sigHex, 'hex');
   if (expectedBuf.length !== actualBuf.length) {
     return false;
   }
   return timingSafeEqual(expectedBuf, actualBuf);
+}
+
+function resolveCsrfBinding(auth: { principal: AuthPrincipal | null; sessionToken?: string }): string {
+  if (auth.sessionToken) {
+    return createHash('sha256').update(auth.sessionToken, 'utf8').digest('hex');
+  }
+  if (auth.principal) {
+    return `bearer:${auth.principal.id}`;
+  }
+  return 'anon';
+}
+
+function assertSameOriginMutation(request: Request, url: URL): void {
+  const origin = request.headers.get('origin')?.trim();
+  if (origin && origin !== url.origin) {
+    throw new UiHttpError(403, 'Origen cruzado no permitido en mutaciones UI.', 'CSRF / Origin inválido');
+  }
+  const secSite = request.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secSite === 'cross-site') {
+    throw new UiHttpError(403, 'Petición cross-site rechazada.', 'CSRF / Sec-Fetch-Site');
+  }
 }
 
 function resolveUiBasePath(request: Request): string {
@@ -195,6 +278,11 @@ function resolveEffectiveUiPrincipal(
     return { principal: null };
   }
   if (session.principalType === 'root') {
+    const expectedFp = deps.getRootSecretFingerprint?.();
+    if (expectedFp && session.secretFp !== expectedFp) {
+      deps.uiStore.deleteSession(rawSession);
+      return { principal: null };
+    }
     return { principal: ROOT_ADMIN_PRINCIPAL, sessionToken: rawSession };
   }
   if (!session.userId) {
@@ -209,22 +297,50 @@ function resolveEffectiveUiPrincipal(
   return { principal: activeUser, sessionToken: rawSession };
 }
 
-async function parseRequestFields(request: Request): Promise<Record<string, unknown>> {
+async function readBoundedRequestText(request: Request, maxBytes: number): Promise<string> {
   const contentLength = Number(request.headers.get('content-length') ?? '0');
-  if (contentLength > MAX_UI_BODY_BYTES) {
-    throw new Error('El cuerpo de la petición excede 256 KB.');
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new UiHttpError(413, 'El cuerpo de la petición excede 256 KB.', 'Payload demasiado grande');
   }
-  const raw = await request.text();
-  if (Buffer.byteLength(raw, 'utf8') > MAX_UI_BODY_BYTES) {
-    throw new Error('El cuerpo de la petición excede 256 KB.');
+  if (!request.body) {
+    return '';
   }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new UiHttpError(413, 'El cuerpo de la petición excede 256 KB.', 'Payload demasiado grande');
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
+}
+
+async function parseRequestFields(request: Request): Promise<Record<string, unknown>> {
+  const raw = await readBoundedRequestText(request, MAX_UI_BODY_BYTES);
   if (!raw.trim()) return {};
 
   const ctype = (request.headers.get('content-type') ?? '').toLowerCase();
   if (ctype.includes('application/json')) {
-    const parsed: unknown = JSON.parse(raw);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new UiHttpError(400, 'El cuerpo JSON está mal formado.', 'JSON inválido');
+    }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('El cuerpo JSON debe ser un objeto.');
+      throw new UiHttpError(400, 'El cuerpo JSON debe ser un objeto.', 'JSON inválido');
     }
     return parsed as Record<string, unknown>;
   }
@@ -278,9 +394,13 @@ function coerceFieldValue(
       if (typeof raw === 'string') {
         const trimmed = raw.trim();
         if (trimmed.startsWith('[')) {
-          const parsed: unknown = JSON.parse(trimmed);
-          if (Array.isArray(parsed)) {
-            return parsed.map((item) => String(item).trim()).filter(Boolean);
+          try {
+            const parsed: unknown = JSON.parse(trimmed);
+            if (Array.isArray(parsed)) {
+              return parsed.map((item) => String(item).trim()).filter(Boolean);
+            }
+          } catch {
+            throw new UiHttpError(400, `El campo "${field.name}" contiene un arreglo JSON inválido.`);
           }
         }
         return trimmed
@@ -341,9 +461,47 @@ function buildAllowedPayloadFromSubmission(opts: {
   return result;
 }
 
+function resolveViewWritableFields(
+  table: AirtableTable,
+  page: UiPageRecord,
+  combinedFilters: FilterCondition[],
+  viewVisibleFields?: string[],
+): string[] {
+  const lockedCols = new Set(combinedFilters.map((f) => f.column));
+  const baseVisible = page.visibleFields?.length ? page.visibleFields : viewVisibleFields;
+  const allowedVisible = baseVisible?.length
+    ? new Set([
+        ...baseVisible,
+        ...(page.type === 'kanban' && page.groupBy ? [page.groupBy] : []),
+      ])
+    : null;
+  return table.fields
+    .filter(
+      (f) =>
+        !isVirtualField(f.type) &&
+        !lockedCols.has(f.name) &&
+        (!allowedVisible || allowedVisible.has(f.name)),
+    )
+    .map((f) => f.name);
+}
+
+function canExpandLinksForPrincipal(
+  deps: UiRouterDeps,
+  principal: AuthPrincipal | null,
+  page: UiPageRecord,
+): boolean {
+  if (!principal) {
+    return page.accessMode === 'public_read';
+  }
+  return deps.airtable
+    .getLinkTargetTables(page.baseId, page.tableSlug)
+    .every((target) => canPerform(principal, 'read', { baseId: page.baseId, table: target }));
+}
+
 function loadPageRecords(
   deps: UiRouterDeps,
   page: UiPageRecord,
+  principal: AuthPrincipal | null,
   options: { searchQuery: string; limit: number; offset: number },
 ): { table: AirtableTable; rows: Record<string, unknown>[]; total: number; combinedFilters: FilterCondition[] } {
   const table = deps.airtable.getTable(page.baseId, page.tableSlug);
@@ -353,13 +511,22 @@ function loadPageRecords(
     ...page.forcedFilters,
   ];
   const sorts = page.sorts.length > 0 ? page.sorts : (view?.sorts ?? []);
+  const visibleFields = page.visibleFields?.length
+    ? [
+        ...new Set([
+          ...page.visibleFields,
+          ...(page.type === 'kanban' && page.groupBy ? [page.groupBy] : []),
+        ]),
+      ]
+    : view?.visibleFields;
 
   const readRes = deps.airtable.readRecords(page.baseId, page.tableSlug, {
     filters: combinedFilters,
     sorts,
+    visibleFields,
     limit: options.searchQuery ? 200 : options.limit,
     offset: options.searchQuery ? 0 : options.offset,
-    expandLinks: true,
+    expandLinks: canExpandLinksForPrincipal(deps, principal, page),
   });
 
   if (!options.searchQuery.trim()) {
@@ -382,6 +549,29 @@ function loadPageRecords(
   };
 }
 
+function parseUiHeartbeatMs(rawHb: string | null): number {
+  if (rawHb === null || rawHb.trim() === '') return 20_000;
+  const n = Number(rawHb);
+  if (!Number.isFinite(n) || n < 0) return 20_000;
+  if (n === 0) return 0;
+  return Math.max(1_000, Math.min(Math.trunc(n), 60_000));
+}
+
+function viewMutationErrorResponse(
+  request: Request,
+  title: string,
+  message: string,
+  status: number,
+): Response {
+  if (request.headers.get('hx-request') === 'true') {
+    return htmlResponse(renderFormFeedback({ ok: false, message }), status, {
+      'hx-retarget': '#ui-view-feedback',
+      'hx-reswap': 'innerHTML',
+    });
+  }
+  return errorHtmlResponse(title, message, status);
+}
+
 function handleUiSseStream(
   request: Request,
   deps: UiRouterDeps,
@@ -391,10 +581,49 @@ function handleUiSseStream(
   forcedFilters: FilterCondition[],
 ): Response {
   const url = new URL(request.url);
-  const rawHb = url.searchParams.get('heartbeatMs');
-  const heartbeatMs = rawHb !== null ? Math.max(0, Math.min(Number(rawHb) || 0, 60_000)) : 20_000;
+  const heartbeatMs = parseUiHeartbeatMs(url.searchParams.get('heartbeatMs'));
 
   let cleanupFn: (() => void) | undefined;
+  let unsubscribeFn: (() => void) | undefined;
+  const matchesForced = (occ: EventOccurrence): boolean => {
+    if (occ.data.table !== table.physicalTable) return false;
+    if (effectivePrincipal && !canReadPhysicalTable(effectivePrincipal, occ.data.table)) {
+      return false;
+    }
+    if (forcedFilters.length === 0) return true;
+    return (
+      matchesAllFilters(occ.data.after, forcedFilters) ||
+      matchesAllFilters(occ.data.before, forcedFilters)
+    );
+  };
+
+  try {
+    unsubscribeFn = deps.hub.addStreamListener(
+      {
+        table: table.physicalTable,
+        operations: ['create', 'update', 'delete'],
+        filters: forcedFilters,
+        matchTarget: 'any',
+      },
+      (occ: EventOccurrence) => {
+        if (matchesForced(occ)) {
+          sendSseFrame?.('db_event', {
+            eventId: occ.eventId,
+            operation: occ.data.operation,
+            rowId: occ.data.rowId,
+          });
+        }
+      },
+    );
+  } catch (err) {
+    return errorHtmlResponse(
+      'Límite de conexiones SSE',
+      err instanceof Error ? err.message : 'Demasiadas conexiones SSE activas.',
+      429,
+    );
+  }
+
+  let sendSseFrame: ((eventName: string, data: unknown) => void) | undefined;
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -412,36 +641,7 @@ function handleUiSseStream(
           cleanup();
         }
       };
-
-      const matchesForced = (occ: EventOccurrence): boolean => {
-        if (occ.data.table !== table.physicalTable) return false;
-        if (effectivePrincipal && !canReadPhysicalTable(effectivePrincipal, occ.data.table)) {
-          return false;
-        }
-        if (forcedFilters.length === 0) return true;
-        return (
-          matchesAllFilters(occ.data.after, forcedFilters) ||
-          matchesAllFilters(occ.data.before, forcedFilters)
-        );
-      };
-
-      const unsubscribe = deps.hub.addStreamListener(
-        {
-          table: table.physicalTable,
-          operations: ['create', 'update', 'delete'],
-          filters: forcedFilters,
-          matchTarget: 'any',
-        },
-        (occ: EventOccurrence) => {
-          if (matchesForced(occ)) {
-            sendFrame('db_event', {
-              eventId: occ.eventId,
-              operation: occ.data.operation,
-              rowId: occ.data.rowId,
-            });
-          }
-        },
-      );
+      sendSseFrame = sendFrame;
 
       const cleanup = () => {
         if (closed) return;
@@ -450,7 +650,7 @@ function handleUiSseStream(
           clearInterval(heartbeatTimer);
           heartbeatTimer = undefined;
         }
-        unsubscribe();
+        unsubscribeFn?.();
         request.signal?.removeEventListener('abort', cleanup);
         try {
           controller.close();
@@ -486,6 +686,61 @@ function handleUiSseStream(
 }
 
 export async function handleUiRequest(request: Request, deps: UiRouterDeps): Promise<Response> {
+  try {
+    return await handleUiRequestInternal(request, deps);
+  } catch (err) {
+    const isHtmx = request.headers.get('hx-request') === 'true';
+    const urlPath = (() => {
+      try {
+        return new URL(request.url).pathname;
+      } catch {
+        return '';
+      }
+    })();
+    const matchedSlug = /^\/app\/([^/]+)\/records(?:\/[^/]+)?$/.exec(urlPath)?.[1];
+    let targetPageType: string | undefined;
+    if (matchedSlug) {
+      try {
+        targetPageType = deps.uiStore.getPageBySlug(decodeURIComponent(matchedSlug))?.type;
+      } catch {
+        targetPageType = undefined;
+      }
+    }
+    const isFormMutation = isHtmx && targetPageType === 'form';
+    const isViewMutation = isHtmx && Boolean(matchedSlug) && !isFormMutation;
+
+    if (err instanceof UiHttpError) {
+      if (isFormMutation) {
+        return htmlResponse(renderFormFeedback({ ok: false, message: err.message }), err.status);
+      }
+      return isViewMutation
+        ? viewMutationErrorResponse(request, err.title ?? 'Error UI', err.message, err.status)
+        : errorHtmlResponse(err.title ?? 'Error UI', err.message, err.status);
+    }
+    if (err instanceof URIError) {
+      return errorHtmlResponse('Ruta inválida', 'La URL contiene caracteres mal codificados.', 400);
+    }
+    if (err instanceof Error && /no existe/i.test(err.message)) {
+      if (isFormMutation) {
+        return htmlResponse(renderFormFeedback({ ok: false, message: err.message }), 404);
+      }
+      return isViewMutation
+        ? viewMutationErrorResponse(request, 'No encontrado', err.message, 404)
+        : errorHtmlResponse('No encontrado', err.message, 404);
+    }
+    if (isFormMutation) {
+      return htmlResponse(
+        renderFormFeedback({ ok: false, message: 'No se pudo procesar el envío del formulario.' }),
+        500,
+      );
+    }
+    return isViewMutation
+      ? viewMutationErrorResponse(request, 'Error interno', 'No se pudo procesar la operación en la UI.', 500)
+      : errorHtmlResponse('Error interno', 'Ocurrió un error al procesar la petición UI.', 500);
+  }
+}
+
+async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Promise<Response> {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
   const basePath = resolveUiBasePath(request);
@@ -493,7 +748,8 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
   const secure = isSecureRequest(request, url);
   const resolvedAuth = resolveEffectiveUiPrincipal(request, deps);
   const effectivePrincipal = resolvedAuth.principal;
-  const logoutCsrfToken = createCsrfToken(csrfSecret, '_logout');
+  const csrfBinding = resolveCsrfBinding(resolvedAuth);
+  const logoutCsrfToken = createCsrfToken(csrfSecret, '_logout', Date.now(), csrfBinding);
 
   if (url.pathname === '/app' || url.pathname === '/app/') {
     if (method !== 'GET') {
@@ -514,7 +770,12 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
   }
 
   const subPath = url.pathname.replace(/^\/app\/?/, '');
-  const segments = subPath.split('/').filter(Boolean).map(decodeURIComponent);
+  let segments: string[];
+  try {
+    segments = subPath.split('/').filter(Boolean).map(decodeURIComponent);
+  } catch {
+    throw new UiHttpError(400, 'La URL contiene secuencias percent-encoded inválidas.', 'Ruta inválida');
+  }
   if (segments.length === 0) {
     return errorHtmlResponse('No encontrado', 'Ruta UI inválida.', 404);
   }
@@ -528,6 +789,7 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
     }
 
     if (method === 'POST') {
+      assertSameOriginMutation(request, url);
       const rawBody = await parseRequestFields(request);
       const nextPath = sanitizeNextPath(
         typeof rawBody.next === 'string' ? rawBody.next : undefined,
@@ -549,6 +811,19 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
         );
       }
 
+      const loginRateKey = getRateClientKey(request, 'login');
+      if (!checkRateLimitCount(loginRateKey, 20)) {
+        return htmlResponse(
+          renderLoginPage({
+            basePath,
+            csrfToken: createCsrfToken(csrfSecret, '_login'),
+            nextPath,
+            errorMessage: 'Demasiados intentos fallidos. Espera unos minutos e inténtalo de nuevo.',
+          }),
+          429,
+        );
+      }
+
       let sessionPrincipalType: 'root' | 'user' | null = null;
       let sessionUserId: string | undefined;
 
@@ -567,7 +842,7 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
           }
         }
       } else if (rawUsername && rawPassword) {
-        const userP = deps.authStore.authenticatePassword(rawUsername, rawPassword);
+        const userP = await deps.authStore.authenticatePasswordAsync(rawUsername, rawPassword);
         if (userP) {
           sessionPrincipalType = 'user';
           sessionUserId = userP.id;
@@ -575,6 +850,7 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
       }
 
       if (!sessionPrincipalType) {
+        recordRateLimitHit(loginRateKey, 300_000);
         return htmlResponse(
           renderLoginPage({
             basePath,
@@ -590,6 +866,7 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
         principalType: sessionPrincipalType,
         userId: sessionUserId,
         ttlSeconds: SESSION_TTL_SECONDS,
+        secretFp: sessionPrincipalType === 'root' ? deps.getRootSecretFingerprint?.() : undefined,
       });
 
       const headers: Record<string, string> = {
@@ -621,12 +898,13 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
     if (method !== 'POST') {
       return errorHtmlResponse('Método no permitido', 'Usa POST en /_logout.', 405);
     }
+    assertSameOriginMutation(request, url);
     const rawBody = await parseRequestFields(request);
     const csrfHeader = request.headers.get('x-csrf-token')?.trim();
     const submittedCsrf =
       csrfHeader || (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined);
 
-    if (!verifyCsrfToken(csrfSecret, '_logout', submittedCsrf)) {
+    if (!verifyCsrfToken(csrfSecret, '_logout', submittedCsrf, Date.now(), csrfBinding)) {
       return errorHtmlResponse('CSRF inválido', 'Token CSRF inválido al cerrar sesión.', 403);
     }
 
@@ -694,7 +972,7 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
       );
     }
 
-    const csrfToken = createCsrfToken(csrfSecret, page.slug);
+    const csrfToken = createCsrfToken(csrfSecret, page.slug, Date.now(), csrfBinding);
     const table = deps.airtable.getTable(page.baseId, page.tableSlug);
 
     if (page.type === 'form') {
@@ -714,7 +992,7 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
     const searchQuery = url.searchParams.get('q') ?? '';
     const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') ?? page.pageSize) || page.pageSize, 100));
     const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0) || 0);
-    const loaded = loadPageRecords(deps, page, { searchQuery, limit, offset });
+    const loaded = loadPageRecords(deps, page, effectivePrincipal, { searchQuery, limit, offset });
 
     return htmlResponse(
       renderViewPage({
@@ -749,11 +1027,11 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
       return errorHtmlResponse('Acceso denegado', 'Sin permiso de lectura en esta página.', 403);
     }
 
-    const csrfToken = createCsrfToken(csrfSecret, page.slug);
+    const csrfToken = createCsrfToken(csrfSecret, page.slug, Date.now(), csrfBinding);
     const searchQuery = url.searchParams.get('q') ?? '';
     const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') ?? page.pageSize) || page.pageSize, 100));
     const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0) || 0);
-    const loaded = loadPageRecords(deps, page, { searchQuery, limit, offset });
+    const loaded = loadPageRecords(deps, page, effectivePrincipal, { searchQuery, limit, offset });
 
     return htmlResponse(
       renderViewFragment({
@@ -809,12 +1087,27 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
         return errorHtmlResponse('Acceso denegado', 'Sin permiso de creación en este formulario.', 403);
       }
 
+      assertSameOriginMutation(request, url);
+      if (page.accessMode === 'public_submit') {
+        const submitRateKey = getRateClientKey(request, `submit:${page.slug}`);
+        if (!checkRateLimitCount(submitRateKey, 30)) {
+          return htmlResponse(
+            renderFormFeedback({
+              ok: false,
+              message: 'Demasiados envíos en poco tiempo. Espera un minuto e inténtalo de nuevo.',
+            }),
+            429,
+          );
+        }
+        recordRateLimitHit(submitRateKey, 60_000);
+      }
+
       const rawBody = await parseRequestFields(request);
       const csrfHeader = request.headers.get('x-csrf-token')?.trim();
       const submittedCsrf =
         csrfHeader || (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined);
 
-      if (!verifyCsrfToken(csrfSecret, page.slug, submittedCsrf)) {
+      if (!verifyCsrfToken(csrfSecret, page.slug, submittedCsrf, Date.now(), csrfBinding)) {
         return htmlResponse(
           renderFormFeedback({
             ok: false,
@@ -848,8 +1141,9 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
         };
         const created = deps.airtable.createRecord(page.baseId, page.tableSlug, finalPayload);
         const headers: Record<string, string> = {};
+        const isHtmx = request.headers.get('hx-request') === 'true';
         if (page.redirectUrl) {
-          if (request.headers.get('hx-request') === 'true') {
+          if (isHtmx) {
             headers['hx-redirect'] = page.redirectUrl;
           } else {
             headers['location'] = page.redirectUrl;
@@ -861,7 +1155,7 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
             message: page.successMessage,
             rowId: created.row.id,
           }),
-          201,
+          page.redirectUrl && !isHtmx ? 303 : 201,
           headers,
         );
       } catch (err) {
@@ -877,7 +1171,12 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
 
     // View quick-create
     if (page.accessMode !== 'authenticated' || !page.allowCreate) {
-      return errorHtmlResponse('Operación no permitida', 'Esta vista no admite creación de registros.', 403);
+      return viewMutationErrorResponse(
+        request,
+        'Operación no permitida',
+        'Esta vista no admite creación de registros.',
+        403,
+      );
     }
     if (!effectivePrincipal) {
       return errorHtmlResponse('Autenticación requerida', 'Se requiere iniciar sesión o Bearer token.', 401, {
@@ -885,19 +1184,27 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
       });
     }
     if (!canAccessUiPage(effectivePrincipal, page, 'create')) {
-      return errorHtmlResponse('Acceso denegado', 'Sin permiso de creación.', 403);
+      return viewMutationErrorResponse(request, 'Acceso denegado', 'Sin permiso de creación.', 403);
     }
+    assertSameOriginMutation(request, url);
 
     const rawBody = await parseRequestFields(request);
     const csrfHeader = request.headers.get('x-csrf-token')?.trim();
     const submittedCsrf =
       csrfHeader || (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined);
-    if (!verifyCsrfToken(csrfSecret, page.slug, submittedCsrf)) {
-      return errorHtmlResponse('CSRF inválido', 'Token CSRF inválido o expirado.', 403);
+    if (!verifyCsrfToken(csrfSecret, page.slug, submittedCsrf, Date.now(), csrfBinding)) {
+      return viewMutationErrorResponse(request, 'CSRF inválido', 'Token CSRF inválido o expirado.', 403);
     }
 
     const table = deps.airtable.getTable(page.baseId, page.tableSlug);
-    const writableNames = table.fields.filter((f) => !isVirtualField(f.type)).map((f) => f.name);
+    const view = page.viewId ? deps.airtable.getView(page.viewId) : null;
+    const combinedFilters = [...(view?.filters ?? []), ...page.forcedFilters];
+    const writableNames = resolveViewWritableFields(
+      table,
+      page,
+      combinedFilters,
+      view?.visibleFields,
+    );
     const fromForm = !(request.headers.get('content-type') ?? '').toLowerCase().includes('application/json');
     try {
       const payload = buildAllowedPayloadFromSubmission({
@@ -909,11 +1216,20 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
       });
       deps.airtable.createRecord(page.baseId, page.tableSlug, payload);
     } catch (err) {
-      return errorHtmlResponse('Error de validación', err instanceof Error ? err.message : String(err), 400);
+      return viewMutationErrorResponse(
+        request,
+        'Error de validación',
+        err instanceof Error ? err.message : String(err),
+        400,
+      );
     }
 
-    const csrfToken = createCsrfToken(csrfSecret, page.slug);
-    const loaded = loadPageRecords(deps, page, { searchQuery: '', limit: page.pageSize, offset: 0 });
+    const csrfToken = createCsrfToken(csrfSecret, page.slug, Date.now(), csrfBinding);
+    const loaded = loadPageRecords(deps, page, effectivePrincipal, {
+      searchQuery: '',
+      limit: page.pageSize,
+      offset: 0,
+    });
     return htmlResponse(
       renderViewFragment({
         page,
@@ -933,7 +1249,12 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
   // PATCH /app/:slug/records/:id
   if ((method === 'PATCH' || method === 'PUT') && segments.length === 3 && segments[1] === 'records') {
     if (page.type === 'form' || page.accessMode !== 'authenticated' || !page.allowUpdate) {
-      return errorHtmlResponse('Operación no permitida', 'Esta vista no admite edición.', 403);
+      return viewMutationErrorResponse(
+        request,
+        'Operación no permitida',
+        'Esta vista no admite edición.',
+        403,
+      );
     }
     if (!effectivePrincipal) {
       return errorHtmlResponse('Autenticación requerida', 'Se requiere iniciar sesión o Bearer token.', 401, {
@@ -941,21 +1262,39 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
       });
     }
     if (!canAccessUiPage(effectivePrincipal, page, 'update')) {
-      return errorHtmlResponse('Acceso denegado', 'Sin permiso de actualización.', 403);
+      return viewMutationErrorResponse(request, 'Acceso denegado', 'Sin permiso de actualización.', 403);
     }
+    assertSameOriginMutation(request, url);
 
     const rawBody = await parseRequestFields(request);
     const csrfHeader = request.headers.get('x-csrf-token')?.trim();
     const submittedCsrf =
       csrfHeader || (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined);
-    if (!verifyCsrfToken(csrfSecret, page.slug, submittedCsrf)) {
-      return errorHtmlResponse('CSRF inválido', 'Token CSRF inválido o expirado.', 403);
+    if (!verifyCsrfToken(csrfSecret, page.slug, submittedCsrf, Date.now(), csrfBinding)) {
+      return viewMutationErrorResponse(request, 'CSRF inválido', 'Token CSRF inválido o expirado.', 403);
     }
 
     const rawId = segments[2];
     const rowId: string | number = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
+    const existing = deps.airtable.getRecord(page.baseId, page.tableSlug, rowId);
+    const view = page.viewId ? deps.airtable.getView(page.viewId) : null;
+    const combinedFilters = [...(view?.filters ?? []), ...page.forcedFilters];
+    if (!existing || (combinedFilters.length > 0 && !matchesAllFilters(existing, combinedFilters))) {
+      return viewMutationErrorResponse(
+        request,
+        'No encontrado',
+        'El registro no existe o no pertenece al alcance de esta vista.',
+        404,
+      );
+    }
+
     const table = deps.airtable.getTable(page.baseId, page.tableSlug);
-    const writableNames = table.fields.filter((f) => !isVirtualField(f.type)).map((f) => f.name);
+    const writableNames = resolveViewWritableFields(
+      table,
+      page,
+      combinedFilters,
+      view?.visibleFields,
+    );
     const fromForm = !(request.headers.get('content-type') ?? '').toLowerCase().includes('application/json');
 
     try {
@@ -968,11 +1307,20 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
       });
       deps.airtable.updateRecord(page.baseId, page.tableSlug, rowId, payload);
     } catch (err) {
-      return errorHtmlResponse('Error al actualizar', err instanceof Error ? err.message : String(err), 400);
+      return viewMutationErrorResponse(
+        request,
+        'Error al actualizar',
+        err instanceof Error ? err.message : String(err),
+        400,
+      );
     }
 
-    const csrfToken = createCsrfToken(csrfSecret, page.slug);
-    const loaded = loadPageRecords(deps, page, { searchQuery: '', limit: page.pageSize, offset: 0 });
+    const csrfToken = createCsrfToken(csrfSecret, page.slug, Date.now(), csrfBinding);
+    const loaded = loadPageRecords(deps, page, effectivePrincipal, {
+      searchQuery: '',
+      limit: page.pageSize,
+      offset: 0,
+    });
     return htmlResponse(
       renderViewFragment({
         page,
@@ -991,7 +1339,12 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
   // DELETE /app/:slug/records/:id
   if (method === 'DELETE' && segments.length === 3 && segments[1] === 'records') {
     if (page.type === 'form' || page.accessMode !== 'authenticated' || !page.allowDelete) {
-      return errorHtmlResponse('Operación no permitida', 'Esta vista no admite borrado.', 403);
+      return viewMutationErrorResponse(
+        request,
+        'Operación no permitida',
+        'Esta vista no admite borrado.',
+        403,
+      );
     }
     if (!effectivePrincipal) {
       return errorHtmlResponse('Autenticación requerida', 'Se requiere iniciar sesión o Bearer token.', 401, {
@@ -999,8 +1352,9 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
       });
     }
     if (!canAccessUiPage(effectivePrincipal, page, 'delete')) {
-      return errorHtmlResponse('Acceso denegado', 'Sin permiso de borrado.', 403);
+      return viewMutationErrorResponse(request, 'Acceso denegado', 'Sin permiso de borrado.', 403);
     }
+    assertSameOriginMutation(request, url);
 
     const rawBody = await parseRequestFields(request);
     const csrfHeader = request.headers.get('x-csrf-token')?.trim();
@@ -1008,16 +1362,35 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
       csrfHeader ||
       (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined) ||
       url.searchParams.get('_csrf')?.trim();
-    if (!verifyCsrfToken(csrfSecret, page.slug, submittedCsrf)) {
-      return errorHtmlResponse('CSRF inválido', 'Token CSRF inválido o expirado.', 403);
+    if (!verifyCsrfToken(csrfSecret, page.slug, submittedCsrf, Date.now(), csrfBinding)) {
+      return viewMutationErrorResponse(request, 'CSRF inválido', 'Token CSRF inválido o expirado.', 403);
     }
 
     const rawId = segments[2];
     const rowId: string | number = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
-    deps.airtable.deleteRecord(page.baseId, page.tableSlug, rowId);
+    const existing = deps.airtable.getRecord(page.baseId, page.tableSlug, rowId);
+    const view = page.viewId ? deps.airtable.getView(page.viewId) : null;
+    const combinedFilters = [...(view?.filters ?? []), ...page.forcedFilters];
+    if (!existing || (combinedFilters.length > 0 && !matchesAllFilters(existing, combinedFilters))) {
+      return viewMutationErrorResponse(
+        request,
+        'No encontrado',
+        'El registro no existe o no pertenece al alcance de esta vista.',
+        404,
+      );
+    }
 
-    const csrfToken = createCsrfToken(csrfSecret, page.slug);
-    const loaded = loadPageRecords(deps, page, { searchQuery: '', limit: page.pageSize, offset: 0 });
+    const delRes = deps.airtable.deleteRecord(page.baseId, page.tableSlug, rowId);
+    if (!delRes.deleted) {
+      return viewMutationErrorResponse(request, 'No encontrado', 'El registro ya no existe.', 404);
+    }
+
+    const csrfToken = createCsrfToken(csrfSecret, page.slug, Date.now(), csrfBinding);
+    const loaded = loadPageRecords(deps, page, effectivePrincipal, {
+      searchQuery: '',
+      limit: page.pageSize,
+      offset: 0,
+    });
     return htmlResponse(
       renderViewFragment({
         page,

@@ -899,4 +899,202 @@ describe('Vistas y Formularios HTMX gobernados por MCP (ui_* + /app/*)', () => {
     });
     expect(afterDelete.status).toBe(401);
   });
+
+  it('endurece UI HTMX contra IDOR, filtrado de campos ocultos, tamper de forcedFilters, CSRF cross-session, Origin y 413/400', async () => {
+    const hub = new EventHub();
+    const store = new SqliteStore(':memory:', (ev) => hub.publishDbEvent(ev, store.listSubscriptions()));
+    const airtable = new AirtableEngine(store, hub);
+    const authStore = new AuthStore(store.getDriver());
+    const uiStore = new UiStore(store.getDriver());
+    const srv = await startHttpServer({
+      store,
+      hub,
+      airtable,
+      authStore,
+      uiStore,
+      port: 0,
+      apiToken: 'root-egm-ui',
+    });
+    cleanups.push(async () => {
+      await srv.close();
+      airtable.dispose();
+      store.close();
+    });
+    const adminClient = new Client({ name: 'ui-egm-admin', version: '1.0.0' });
+    await adminClient.connect(
+      new StreamableHTTPClientTransport(new URL(srv.mcpUrl), {
+        requestInit: { headers: { Authorization: 'Bearer root-egm-ui' } },
+      }),
+    );
+    cleanups.push(() => adminClient.close());
+
+    await adminClient.callTool({
+      name: 'at_create_table',
+      arguments: {
+        slug: 'tickets',
+        fields: [
+          { name: 'title', type: 'text', required: true },
+          { name: 'tenant', type: 'text', required: true },
+          { name: 'internal_secret', type: 'text' },
+        ],
+      },
+    });
+
+    const tA = await adminClient.callTool({
+      name: 'at_create_record',
+      arguments: {
+        table: 'tickets',
+        data: { title: 'Ticket Acme', tenant: 'acme', internal_secret: 'TOP-SECRET-VALUE' },
+      },
+    });
+    const tB = await adminClient.callTool({
+      name: 'at_create_record',
+      arguments: {
+        table: 'tickets',
+        data: { title: 'Ticket Other', tenant: 'other', internal_secret: 'OTHER-SECRET' },
+      },
+    });
+    const idA = String((tA.structuredContent as { row: { id: unknown } }).row.id);
+    const idB = String((tB.structuredContent as { row: { id: unknown } }).row.id);
+
+    // Crear vista restringida a tenant='acme' y visibleFields=['title'] (oculta internal_secret y bloquea tenant)
+    await adminClient.callTool({
+      name: 'ui_create_page',
+      arguments: {
+        type: 'table',
+        slug: 'acme-tickets',
+        title: 'Tickets Acme',
+        table: 'tickets',
+        visibleFields: ['title'],
+        forcedFilters: [{ column: 'tenant', operator: 'eq', value: 'acme' }],
+        accessMode: 'authenticated',
+        allowCreate: true,
+        allowUpdate: true,
+        allowDelete: true,
+      },
+    });
+
+    // Public_read con allowedUsers debe fallar en ui_create_page
+    const badPublicAccess = await adminClient.callTool({
+      name: 'ui_create_page',
+      arguments: {
+        type: 'table',
+        slug: 'bad-pub',
+        title: 'Bad',
+        table: 'tickets',
+        accessMode: 'public_read',
+        allowedUsers: ['root'],
+      },
+    });
+    expect(badPublicAccess.isError).toBe(true);
+
+    // Login root
+    const loginHtml = await (await fetch(`${srv.url}/app/_login`)).text();
+    const loginCsrf = extractCsrfFromHtml(loginHtml);
+    const loginRes = await fetch(`${srv.url}/app/_login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ _csrf: loginCsrf, token: 'root-egm-ui' }).toString(),
+      redirect: 'manual',
+    });
+    const sessionCookie = extractSessionCookie(loginRes);
+
+    // 1. ?q= NO puede inferir valores de columnas ocultas (internal_secret)
+    const probeHidden = await fetch(
+      `${srv.url}/app/acme-tickets/fragment?q=${encodeURIComponent('TOP-SECRET-VALUE')}`,
+      { headers: { Cookie: sessionCookie } },
+    );
+    expect(probeHidden.status).toBe(200);
+    expect(await probeHidden.text()).not.toContain('Ticket Acme');
+
+    // Obtener CSRF de sesión autenticada
+    const pageHtml = await (
+      await fetch(`${srv.url}/app/acme-tickets`, { headers: { Cookie: sessionCookie } })
+    ).text();
+    const pageCsrf = extractCsrfFromHtml(pageHtml, '/app/acme-tickets/records');
+
+    // 2. IDOR: PATCH y DELETE sobre idB (tenant='other', fuera de forcedFilters) => 404
+    const idorPatch = await fetch(`${srv.url}/app/acme-tickets/records/${idB}`, {
+      method: 'PATCH',
+      headers: {
+        Cookie: sessionCookie,
+        'content-type': 'application/x-www-form-urlencoded',
+        'hx-request': 'true',
+      },
+      body: new URLSearchParams({ _csrf: pageCsrf, title: 'Hacked' }).toString(),
+    });
+    expect(idorPatch.status).toBe(404);
+    expect(idorPatch.headers.get('hx-retarget')).toBe('#ui-view-feedback');
+
+    const idorDelete = await fetch(`${srv.url}/app/acme-tickets/records/${idB}`, {
+      method: 'DELETE',
+      headers: {
+        Cookie: sessionCookie,
+        'x-csrf-token': pageCsrf,
+      },
+    });
+    expect(idorDelete.status).toBe(404);
+
+    // 3. No se pueden modificar campos bloqueados por forcedFilters ('tenant') ni ocultos ('internal_secret') vía PATCH en idA
+    const tamperPatch = await fetch(`${srv.url}/app/acme-tickets/records/${idA}`, {
+      method: 'PATCH',
+      headers: { Cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        _csrf: pageCsrf,
+        title: 'Ticket Acme Editado',
+        tenant: 'hijacked',
+        internal_secret: 'tampered',
+      }).toString(),
+    });
+    expect(tamperPatch.status).toBe(200);
+    const recAfter = await adminClient.callTool({
+      name: 'at_get_record',
+      arguments: { table: 'tickets', id: idA },
+    });
+    const rowAfter = (recAfter.structuredContent as { row: Record<string, unknown> }).row;
+    expect(rowAfter.title).toBe('Ticket Acme Editado');
+    expect(rowAfter.tenant).toBe('acme');
+    expect(rowAfter.internal_secret).toBe('TOP-SECRET-VALUE');
+
+    // 4. CSRF token de una sesión NO sirve en una segunda sesión ni desde Origin externo
+    const loginRes2 = await fetch(`${srv.url}/app/_login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ _csrf: loginCsrf, token: 'root-egm-ui' }).toString(),
+      redirect: 'manual',
+    });
+    const sessionCookie2 = extractSessionCookie(loginRes2);
+    const crossSessionPatch = await fetch(`${srv.url}/app/acme-tickets/records/${idA}`, {
+      method: 'PATCH',
+      headers: { Cookie: sessionCookie2, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ _csrf: pageCsrf, title: 'Replay' }).toString(),
+    });
+    expect(crossSessionPatch.status).toBe(403);
+
+    const badOriginPatch = await fetch(`${srv.url}/app/acme-tickets/records/${idA}`, {
+      method: 'PATCH',
+      headers: {
+        Cookie: sessionCookie,
+        Origin: 'https://evil.attacker.com',
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ _csrf: pageCsrf, title: 'BadOrigin' }).toString(),
+    });
+    expect(badOriginPatch.status).toBe(403);
+
+    // 5. URI mal codificada => 400 y payload > 256 KB => 413
+    const badUri = await fetch(`${srv.url}/app/%E0%A4%A`);
+    expect(badUri.status).toBe(400);
+
+    const oversized = await fetch(`${srv.url}/app/acme-tickets/records`, {
+      method: 'POST',
+      headers: {
+        Cookie: sessionCookie,
+        'content-type': 'application/json',
+        'x-csrf-token': pageCsrf,
+      },
+      body: JSON.stringify({ title: 'x'.repeat(270 * 1024) }),
+    });
+    expect(oversized.status).toBe(413);
+  });
 });

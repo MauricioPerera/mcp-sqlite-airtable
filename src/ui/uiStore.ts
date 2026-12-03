@@ -81,17 +81,24 @@ export class UiStore {
         "principal_type" TEXT NOT NULL,
         "user_id" TEXT,
         "expires_at" TEXT NOT NULL,
-        "created_at" TEXT NOT NULL
+        "created_at" TEXT NOT NULL,
+        "secret_fp" TEXT
       );
       CREATE INDEX IF NOT EXISTS "_idx_mcp_ui_sessions_expires"
         ON "_mcp_ui_sessions" ("expires_at");
     `);
+
+    const cols = this.driver.all<{ name: string }>(`PRAGMA table_info("_mcp_ui_sessions")`);
+    if (!cols.some((c) => c.name === 'secret_fp')) {
+      this.driver.exec(`ALTER TABLE "_mcp_ui_sessions" ADD COLUMN "secret_fp" TEXT`);
+    }
   }
 
   createSession(opts: {
     principalType: 'root' | 'user';
     userId?: string;
     ttlSeconds?: number;
+    secretFp?: string;
   }): { sessionToken: string; expiresAt: string } {
     const rawToken = randomBytes(32).toString('base64url');
     const tokenHash = createHash('sha256').update(rawToken, 'utf8').digest('hex');
@@ -100,14 +107,16 @@ export class UiStore {
     const createdAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
+    this.driver.run(`DELETE FROM "_mcp_ui_sessions" WHERE "expires_at" <= ?`, createdAt);
     this.driver.run(
-      `INSERT INTO "_mcp_ui_sessions" ("token_hash", "principal_type", "user_id", "expires_at", "created_at")
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO "_mcp_ui_sessions" ("token_hash", "principal_type", "user_id", "expires_at", "created_at", "secret_fp")
+       VALUES (?, ?, ?, ?, ?, ?)`,
       tokenHash,
       opts.principalType,
       opts.userId ?? null,
       expiresAt,
       createdAt,
+      opts.secretFp ?? null,
     );
     return { sessionToken: rawToken, expiresAt };
   }
@@ -116,6 +125,7 @@ export class UiStore {
     principalType: 'root' | 'user';
     userId?: string;
     expiresAt: string;
+    secretFp?: string;
   } | null {
     const trimmed = rawToken.trim();
     if (!trimmed) return null;
@@ -125,6 +135,7 @@ export class UiStore {
       principal_type: string;
       user_id: string | null;
       expires_at: string;
+      secret_fp?: string | null;
     }>(`SELECT * FROM "_mcp_ui_sessions" WHERE "token_hash" = ? LIMIT 1`, tokenHash);
     if (!row) return null;
 
@@ -138,6 +149,7 @@ export class UiStore {
       principalType: row.principal_type === 'root' ? 'root' : 'user',
       userId: row.user_id ?? undefined,
       expiresAt: row.expires_at,
+      secretFp: row.secret_fp ?? undefined,
     };
   }
 
@@ -273,8 +285,23 @@ export class UiStore {
     return page;
   }
 
+  private assertAccessListConsistency(
+    accessMode: UiPageRecord['accessMode'],
+    allowedUsers: string[],
+    allowedRoles: UserRole[],
+  ): void {
+    if (accessMode !== 'authenticated' && (allowedUsers.length > 0 || allowedRoles.length > 0)) {
+      throw new Error(
+        'allowedUsers y allowedRoles solo aplican cuando accessMode="authenticated". En modos públicos generarían confusión de seguridad.',
+      );
+    }
+  }
+
   createForm(input: CreateUiFormInput): UiPageRecord {
     this.assertValidSlug(input.slug);
+    const allowedUsers = input.allowedUsers ?? [];
+    const allowedRoles = input.allowedRoles ?? [];
+    this.assertAccessListConsistency(input.accessMode, allowedUsers, allowedRoles);
     const now = new Date().toISOString();
     const record: UiPageRecord = {
       id: `ui_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
@@ -285,8 +312,8 @@ export class UiStore {
       baseId: input.baseId,
       tableSlug: input.table,
       accessMode: input.accessMode,
-      allowedUsers: input.allowedUsers ?? [],
-      allowedRoles: input.allowedRoles ?? [],
+      allowedUsers,
+      allowedRoles,
       enabled: input.enabled ?? true,
       fields: input.fields,
       hiddenDefaults: input.hiddenDefaults ?? {},
@@ -310,6 +337,9 @@ export class UiStore {
 
   createPage(input: CreateUiPageInput): UiPageRecord {
     this.assertValidSlug(input.slug);
+    const allowedUsers = input.allowedUsers ?? [];
+    const allowedRoles = input.allowedRoles ?? [];
+    this.assertAccessListConsistency(input.accessMode, allowedUsers, allowedRoles);
     const now = new Date().toISOString();
     const record: UiPageRecord = {
       id: `ui_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
@@ -321,8 +351,8 @@ export class UiStore {
       tableSlug: input.table,
       viewId: input.viewId,
       accessMode: input.accessMode,
-      allowedUsers: input.allowedUsers ?? [],
-      allowedRoles: input.allowedRoles ?? [],
+      allowedUsers,
+      allowedRoles,
       enabled: input.enabled ?? true,
       visibleFields: input.visibleFields,
       groupBy: input.groupBy,
@@ -418,6 +448,10 @@ export class UiStore {
       );
     }
 
+    const nextAllowedUsers = patch.allowedUsers ?? current.allowedUsers;
+    const nextAllowedRoles = patch.allowedRoles ?? current.allowedRoles;
+    this.assertAccessListConsistency(nextAccessMode, nextAllowedUsers, nextAllowedRoles);
+
     const updated: UiPageRecord = {
       ...current,
       title: patch.title ?? current.title,
@@ -431,8 +465,8 @@ export class UiStore {
       forcedFilters: patch.forcedFilters ?? current.forcedFilters,
       sorts: patch.sorts ?? current.sorts,
       accessMode: nextAccessMode,
-      allowedUsers: patch.allowedUsers ?? current.allowedUsers,
-      allowedRoles: patch.allowedRoles ?? current.allowedRoles,
+      allowedUsers: nextAllowedUsers,
+      allowedRoles: nextAllowedRoles,
       allowCreate: current.type === 'form' ? true : nextAllowCreate,
       allowUpdate: current.type === 'form' ? false : nextAllowUpdate,
       allowDelete: current.type === 'form' ? false : nextAllowDelete,

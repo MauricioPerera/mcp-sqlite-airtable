@@ -36,6 +36,15 @@ export interface EventHubOptions {
   maxWebhookConcurrency?: number;
 }
 
+const MAX_STREAM_LISTENERS = 200;
+
+export class TooManyStreamListenersError extends Error {
+  constructor(maxListeners = MAX_STREAM_LISTENERS) {
+    super(`Límite máximo de listeners SSE alcanzado (${maxListeners}).`);
+    this.name = 'TooManyStreamListenersError';
+  }
+}
+
 export class EventHub {
   public readonly bus: InMemoryServerEventBus;
   public readonly allowPrivateWebhooks: boolean;
@@ -94,6 +103,9 @@ export class EventHub {
     filter: StreamFilter,
     callback: (occurrence: EventOccurrence) => void,
   ): () => void {
+    if (this.streamListeners.size >= MAX_STREAM_LISTENERS) {
+      throw new TooManyStreamListenersError(MAX_STREAM_LISTENERS);
+    }
     const id = randomUUID();
     this.streamListeners.set(id, { id, filter, callback });
     return () => {

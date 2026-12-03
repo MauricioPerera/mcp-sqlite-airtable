@@ -1,4 +1,11 @@
-import { createHash, pbkdf2Sync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  createHash,
+  pbkdf2,
+  pbkdf2Sync,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from 'node:crypto';
 import type { SqlDriver } from '../db/sqlDriver.js';
 import {
   buildPermissionsFromRole,
@@ -70,20 +77,77 @@ export function hashUserPassword(password: string): string {
   return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${salt}$${derived}`;
 }
 
-export function verifyUserPassword(password: string, storedHash: string): boolean {
+const DUMMY_PBKDF2_SALT = '00112233445566778899aabbccddeeff';
+
+function parseStoredPbkdf2(
+  storedHash: string,
+): { iterations: number; salt: string; expectedBuf: Buffer } | null {
   const parts = storedHash.split('$');
   if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') {
-    return false;
+    return null;
   }
   const iterations = Number(parts[1]);
   const salt = parts[2];
   const expectedHex = parts[3];
-  if (!Number.isInteger(iterations) || iterations < 10_000 || !salt || !/^[0-9a-f]+$/i.test(expectedHex)) {
+  if (
+    !Number.isInteger(iterations) ||
+    iterations < 10_000 ||
+    !salt ||
+    !/^[0-9a-f]+$/i.test(expectedHex)
+  ) {
+    return null;
+  }
+  return {
+    iterations,
+    salt,
+    expectedBuf: Buffer.from(expectedHex, 'hex'),
+  };
+}
+
+function pbkdf2Promise(
+  password: string,
+  salt: string,
+  iterations: number,
+  keylen: number,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    pbkdf2(password, salt, iterations, keylen, 'sha256', (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
+}
+
+export function verifyUserPassword(password: string, storedHash: string): boolean {
+  const parsed = parseStoredPbkdf2(storedHash);
+  if (!parsed) {
     return false;
   }
-  const expectedBuf = Buffer.from(expectedHex, 'hex');
-  const actualBuf = pbkdf2Sync(password, salt, iterations, expectedBuf.length, 'sha256');
-  return timingSafeEqual(actualBuf, expectedBuf);
+  const actualBuf = pbkdf2Sync(
+    password,
+    parsed.salt,
+    parsed.iterations,
+    parsed.expectedBuf.length,
+    'sha256',
+  );
+  return timingSafeEqual(actualBuf, parsed.expectedBuf);
+}
+
+export async function verifyUserPasswordAsync(
+  password: string,
+  storedHash: string,
+): Promise<boolean> {
+  const parsed = parseStoredPbkdf2(storedHash);
+  if (!parsed) {
+    return false;
+  }
+  const actualBuf = await pbkdf2Promise(
+    password,
+    parsed.salt,
+    parsed.iterations,
+    parsed.expectedBuf.length,
+  );
+  return timingSafeEqual(actualBuf, parsed.expectedBuf);
 }
 
 export class AuthStore {
@@ -278,7 +342,25 @@ export class AuthStore {
       );
     }
 
+    if (
+      updates.password !== undefined ||
+      updates.enabled === false ||
+      updates.role !== undefined ||
+      updates.permissions !== undefined
+    ) {
+      this.revokeUiSessionsForUser(current.id);
+    }
+
     return this.getUserByNameOrId(current.id)!;
+  }
+
+  private revokeUiSessionsForUser(userId: string): void {
+    const exists = this.driver.get<{ name: string }>(
+      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '_mcp_ui_sessions'`,
+    );
+    if (exists) {
+      this.driver.run(`DELETE FROM "_mcp_ui_sessions" WHERE "user_id" = ?`, userId);
+    }
   }
 
   rotateUserToken(userRef: string): { user: UserRecord; token: string } {
@@ -301,6 +383,7 @@ export class AuthStore {
       now,
       current.id,
     );
+    this.revokeUiSessionsForUser(current.id);
 
     return {
       user: this.getUserByNameOrId(current.id)!,
@@ -313,6 +396,7 @@ export class AuthStore {
     if (!current) {
       return { deleted: false };
     }
+    this.revokeUiSessionsForUser(current.id);
     const info = this.driver.run(`DELETE FROM "_mcp_users" WHERE "id" = ?`, current.id);
     return {
       deleted: info.changes > 0,
@@ -372,9 +456,31 @@ export class AuthStore {
       trimmed,
     );
     if (!raw?.password_hash) {
+      // Equalize PBKDF2 work when account or password hash is missing
+      pbkdf2Sync(password, DUMMY_PBKDF2_SALT, PBKDF2_ITERATIONS, PBKDF2_KEYLEN, 'sha256');
       return null;
     }
     if (!verifyUserPassword(password, raw.password_hash)) {
+      return null;
+    }
+    return this.rowToActivePrincipal(raw, true);
+  }
+
+  async authenticatePasswordAsync(
+    username: string,
+    password: string,
+  ): Promise<AuthPrincipal | null> {
+    const trimmed = username.trim();
+    if (!trimmed || !password) return null;
+    const raw = this.driver.get<RawUserRow>(
+      `SELECT * FROM "_mcp_users" WHERE "name" = ? LIMIT 1`,
+      trimmed,
+    );
+    if (!raw?.password_hash) {
+      await pbkdf2Promise(password, DUMMY_PBKDF2_SALT, PBKDF2_ITERATIONS, PBKDF2_KEYLEN);
+      return null;
+    }
+    if (!(await verifyUserPasswordAsync(password, raw.password_hash))) {
       return null;
     }
     return this.rowToActivePrincipal(raw, true);

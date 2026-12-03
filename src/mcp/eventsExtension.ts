@@ -15,6 +15,7 @@ import { validateWebhookUrl } from '../events/webhookDispatcher.js';
 import {
   assertPermission,
   canReadPhysicalTable,
+  hasUnrestrictedTableScope,
   ROOT_ADMIN_PRINCIPAL,
   type AuthPrincipal,
 } from '../auth/authTypes.js';
@@ -279,11 +280,15 @@ export function attachEventsExtension(
       const visibleOccurrences = polled.occurrences.filter((occ) =>
         canReadPhysicalTable(p, occ.data.table),
       );
+      const safeCursor =
+        visibleOccurrences.length > 0
+          ? visibleOccurrences[visibleOccurrences.length - 1].cursor
+          : (params.cursor ?? encodeCursor(0));
 
       return {
         resultType: 'complete',
         events: visibleOccurrences,
-        cursor: polled.cursor,
+        cursor: safeCursor,
         truncated: polled.truncated,
         hasMore: polled.hasMore,
         nextPollMs: 1000,
@@ -302,6 +307,11 @@ export function attachEventsExtension(
         assertPermission(p, 'read', { physicalTable: args.table });
       } else {
         assertPermission(p, 'events');
+        if (!hasUnrestrictedTableScope(p, ['events', 'read'])) {
+          throw new Error(
+            'Permiso denegado: solo un usuario con alcance global sobre todas las bases/tablas puede suscribirse con table="*". Especifica una tabla concreta.',
+          );
+        }
       }
 
       const operations = resolveOperations(params.name, args.operations);

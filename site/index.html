@@ -11,7 +11,7 @@
   <meta property="og:title" content="mcp-sqlite-airtable — MCP 2026-07-28 + Airtable Headless en Cloudflare" />
   <meta
     property="og:description"
-    content="54 herramientas MCP, 19 tipos de campo, RBAC granular, API REST OpenAPI 3.1 y eventos SSE en tiempo real sobre Durable Objects SQLite."
+    content="61 herramientas MCP, 16 recursos, 19 tipos de campo, vistas HTMX (/app/*), RBAC granular con PBKDF2, API REST OpenAPI 3.1 y eventos SSE sobre Durable Objects SQLite o Node.js 24+."
   />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://mauricioperera.github.io/mcp-sqlite-airtable/" />
@@ -710,16 +710,16 @@
         <div>
           <span class="pill">
             <span class="pill-dot"></span>
-            MCP 2026-07-28 · Cloudflare Durable Objects · RBAC + REST/SSE
+            MCP 2026-07-28 · Cloudflare Durable Objects · Node/VPS · HTMX UI + REST/SSE
           </span>
           <h1>
             Tu base estilo Airtable para
-            <span class="gradient-text">Agentes IA y Webs Headless</span>
+            <span class="gradient-text">Agentes IA, HTMX UI y Webs Headless</span>
           </h1>
           <p class="hero-sub">
-            Un solo despliegue en Cloudflare Workers te da almacenamiento SQLite aislado por workspace,
-            54 herramientas MCP (esquemas relacionales, vistas, fórmulas y automatizaciones), permisos
-            granulares por agente y una API REST + SSE lista para cualquier frontend.
+            Un solo despliegue en Cloudflare Workers o Node.js 24+ te da SQLite aislado por workspace,
+            61 herramientas MCP (esquemas relacionales, vistas, fórmulas, automatizaciones y UI HTMX),
+            RBAC granular y API REST + SSE lista para cualquier cliente.
           </p>
           <div class="hero-actions">
             <a
@@ -757,10 +757,10 @@
         <div class="terminal" aria-label="Ejemplos interactivos de MCP, RBAC y API REST">
           <div class="terminal-top">
             <div class="tabs" role="tablist">
-              <button type="button" class="tab-btn active" data-tab="mcp">Agente MCP</button>
-              <button type="button" class="tab-btn" data-tab="rbac">RBAC (auth_*)</button>
-              <button type="button" class="tab-btn" data-tab="rest">REST + SSE</button>
-              <button type="button" class="tab-btn" data-tab="cli">Deploy &amp; E2E</button>
+              <button type="button" class="tab-btn active" data-tab="mcp" role="tab" aria-selected="true">Agente MCP</button>
+              <button type="button" class="tab-btn" data-tab="rbac" role="tab" aria-selected="false">RBAC (auth_*)</button>
+              <button type="button" class="tab-btn" data-tab="rest" role="tab" aria-selected="false">REST + SSE</button>
+              <button type="button" class="tab-btn" data-tab="cli" role="tab" aria-selected="false">Deploy &amp; E2E</button>
             </div>
             <button type="button" class="copy-mini" id="copyCodeTabBtn">Copiar</button>
           </div>
@@ -831,24 +831,24 @@ npm run cf:e2e -- --url https://&lt;worker&gt;.workers.dev</code></pre>
 
       <div class="container stats" aria-label="Métricas del servidor">
         <div class="stat-card">
-          <div class="stat-value">54</div>
-          <div class="stat-label">Herramientas MCP (`sqlite_*`, `at_*`, `auth_*`, `events_*`)</div>
+          <div class="stat-value">61</div>
+          <div class="stat-label">Herramientas MCP (<code>sqlite_*</code>, <code>at_*</code>, <code>auth_*</code>, <code>ui_*</code>, <code>events_*</code>)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value">16</div>
+          <div class="stat-label">Recursos suscribibles (tablas, vistas, bases, páginas UI y eventos)</div>
         </div>
         <div class="stat-card">
           <div class="stat-value">19</div>
-          <div class="stat-label">Tipos de campo Airtable incl. `link`, `lookup`, `rollup` y `formula`</div>
+          <div class="stat-label">Tipos de campo Airtable incl. <code>link</code>, <code>lookup</code>, <code>rollup</code> y <code>formula</code></div>
         </div>
         <div class="stat-card">
-          <div class="stat-value">4 Roles</div>
-          <div class="stat-label">RBAC granular + reglas por tabla + guardia SQL en JOIN/CTE</div>
+          <div class="stat-value">RBAC + UI</div>
+          <div class="stat-label">Tokens SHA-256, web login PBKDF2 y vistas HTMX bajo <code>/app/*</code></div>
         </div>
         <div class="stat-card">
           <div class="stat-value">0 Polling</div>
-          <div class="stat-label">100% push por SSE (`events/stream`), `subscriptions/listen` y HMAC</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-value">100% Edge</div>
-          <div class="stat-label">SQLite embebido en Durable Objects aislado por `/w/&lt;workspace&gt;`</div>
+          <div class="stat-label">100% push por SSE (<code>events/stream</code>), <code>subscriptions/listen</code> y HMAC</div>
         </div>
       </div>
     </section>
@@ -906,22 +906,22 @@ npm run cf:e2e -- --url https://&lt;worker&gt;.workers.dev</code></pre>
           </article>
 
           <article class="card">
-            <span class="card-badge badge-amber">/w/&lt;workspaceId&gt;/</span>
-            <h3>Aislamiento por Workspace</h3>
+            <span class="card-badge badge-emerald">ui_* (7 tools) + /app/*</span>
+            <h3>Vistas y Formularios HTMX en vivo</h3>
             <p>
-              Cada ruta <code>/w/crm/</code>, <code>/w/cms/</code> o <code>/w/ops/</code> enruta al instante a
-              su propio Durable Object SQLite (<code>AirtableMcpAgent</code>), separando datos, usuarios,
-              suscripciones y logs de eventos.
+              El agente publica formularios, tablas, Kanban y listas HTML bajo <code>/app/:slug</code> con
+              login web PBKDF2-SHA256, cookies <code>HttpOnly</code>, control por usuario/rol
+              (<code>allowedUsers</code>/<code>allowedRoles</code>), protección IDOR y recarga SSE.
             </p>
           </article>
 
           <article class="card">
-            <span class="card-badge badge-emerald">Workers + Node.js 24+</span>
-            <h3>Dual Runtime sin fricción</h3>
+            <span class="card-badge badge-emerald">Workers · VPS Linux · Node 24+</span>
+            <h3>Runtime Dual y Aislamiento</h3>
             <p>
-              Ejecuta exactamente el mismo motor en Cloudflare Workers (Durable Objects SQLite) o en local
-              sobre <code>node:sqlite</code> (<code>--transport http</code> o <code>stdio</code>), validado con
-              52 pruebas locales y 11 pruebas E2E en la nube.
+              Corre sobre Cloudflare Workers (Durable Objects SQLite aislados por
+              <code>/w/&lt;ws&gt;/</code>) o Node.js 24+ (<code>node:sqlite</code> WAL / VPS Linux con
+              systemd + Nginx), validado con 59 pruebas locales y 11 E2E en la nube.
             </p>
           </article>
         </div>
@@ -940,7 +940,7 @@ npm run cf:e2e -- --url https://&lt;worker&gt;.workers.dev</code></pre>
         </div>
 
         <div class="arch-box">
-          <svg viewBox="0 0 960 270" role="img" aria-label="Diagrama de arquitectura de mcp-sqlite-airtable">
+          <svg viewBox="0 0 1000 270" role="img" aria-label="Diagrama de arquitectura de mcp-sqlite-airtable">
             <defs>
               <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
@@ -948,49 +948,49 @@ npm run cf:e2e -- --url https://&lt;worker&gt;.workers.dev</code></pre>
             </defs>
 
             <!-- Clients -->
-            <rect x="16" y="24" width="230" height="92" rx="12" fill="#131926" stroke="#38bdf8" stroke-opacity="0.55" />
+            <rect x="16" y="24" width="254" height="92" rx="12" fill="#131926" stroke="#38bdf8" stroke-opacity="0.55" />
             <text x="34" y="54" fill="#7dd3fc" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">AGENTES IA (MCP)</text>
             <text x="34" y="76" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="14" font-weight="700">Claude / Cursor / Codex</text>
-            <text x="34" y="98" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="11">/w/&lt;ws&gt;/mcp · SSE · 54 tools</text>
+            <text x="34" y="98" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="10.5">/w/&lt;ws&gt;/mcp · 61 tools · 16 res</text>
 
-            <rect x="16" y="150" width="230" height="92" rx="12" fill="#131926" stroke="#10b981" stroke-opacity="0.55" />
-            <text x="34" y="180" fill="#6ee7b7" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">WEB HEADLESS / APPS</text>
-            <text x="34" y="202" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="14" font-weight="700">Next.js / Astro / BFF / CLI</text>
-            <text x="34" y="224" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="11">/w/&lt;ws&gt;/api/v1/* · /events/stream</text>
+            <rect x="16" y="150" width="254" height="92" rx="12" fill="#131926" stroke="#10b981" stroke-opacity="0.55" />
+            <text x="34" y="180" fill="#6ee7b7" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600">HEADLESS &amp; HTMX UI</text>
+            <text x="34" y="202" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="14" font-weight="700">Webs / Apps / Browser / CLI</text>
+            <text x="34" y="224" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="10.5">/w/&lt;ws&gt;/api/v1/* · /w/&lt;ws&gt;/app/*</text>
 
             <!-- Arrows to Worker -->
-            <line x1="246" y1="70" x2="322" y2="115" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)" />
-            <line x1="246" y1="196" x2="322" y2="152" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)" />
+            <line x1="270" y1="70" x2="342" y2="115" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)" />
+            <line x1="270" y1="196" x2="342" y2="152" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)" />
 
             <!-- Worker Edge -->
-            <rect x="330" y="34" width="250" height="200" rx="14" fill="#10141f" stroke="#f38020" stroke-opacity="0.7" />
-            <text x="352" y="64" fill="#fdba74" font-family="JetBrains Mono, monospace" font-size="12" font-weight="700">CLOUDFLARE WORKER (EDGE)</text>
-            <text x="352" y="88" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="800">Router + Auth Fail-Closed</text>
-            <rect x="352" y="106" width="206" height="32" rx="8" fill="#090b10" stroke="#334155" />
-            <text x="364" y="126" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="11">Bearer: MCP_API_TOKEN | mcp_u_*</text>
-            <rect x="352" y="148" width="206" height="32" rx="8" fill="#090b10" stroke="#334155" />
-            <text x="364" y="168" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="11">CORS / Origin / Host Guard</text>
-            <rect x="352" y="190" width="206" height="28" rx="8" fill="#090b10" stroke="#334155" />
-            <text x="364" y="208" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="11">Validación &lt;workspaceId&gt;</text>
+            <rect x="350" y="34" width="266" height="200" rx="14" fill="#10141f" stroke="#f38020" stroke-opacity="0.7" />
+            <text x="372" y="64" fill="#fdba74" font-family="JetBrains Mono, monospace" font-size="12" font-weight="700">CLOUDFLARE WORKER (EDGE)</text>
+            <text x="372" y="88" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="800">Router + Auth Fail-Closed</text>
+            <rect x="372" y="106" width="222" height="32" rx="8" fill="#090b10" stroke="#334155" />
+            <text x="384" y="126" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="10.5">Bearer: MCP_API_TOKEN | mcp_u_*</text>
+            <rect x="372" y="148" width="222" height="32" rx="8" fill="#090b10" stroke="#334155" />
+            <text x="384" y="168" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="10.5">CORS / Origin / Host Guard</text>
+            <rect x="372" y="190" width="222" height="28" rx="8" fill="#090b10" stroke="#334155" />
+            <text x="384" y="208" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="10.5">Validación &lt;workspaceId&gt;</text>
 
             <!-- Arrow to DO -->
-            <line x1="580" y1="134" x2="646" y2="134" stroke="#f38020" stroke-width="2.2" marker-end="url(#arrow)" />
+            <line x1="616" y1="134" x2="680" y2="134" stroke="#f38020" stroke-width="2.2" marker-end="url(#arrow)" />
 
             <!-- Durable Object -->
-            <rect x="654" y="20" width="290" height="228" rx="14" fill="#131926" stroke="#a78bfa" stroke-opacity="0.65" />
-            <text x="676" y="50" fill="#c4b5fd" font-family="JetBrains Mono, monospace" font-size="12" font-weight="700">DURABLE OBJECT (SQLITE)</text>
-            <text x="676" y="74" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="800">AirtableMcpAgent / &lt;ws&gt;</text>
+            <rect x="688" y="20" width="296" height="228" rx="14" fill="#131926" stroke="#a78bfa" stroke-opacity="0.65" />
+            <text x="710" y="50" fill="#c4b5fd" font-family="JetBrains Mono, monospace" font-size="12" font-weight="700">DURABLE OBJECT (SQLITE)</text>
+            <text x="710" y="74" fill="#f1f5f9" font-family="Inter, sans-serif" font-size="15" font-weight="800">AirtableMcpAgent / &lt;ws&gt;</text>
 
-            <rect x="676" y="90" width="246" height="34" rx="8" fill="#090b10" stroke="#334155" />
-            <text x="688" y="111" fill="#e2e8f0" font-family="JetBrains Mono, monospace" font-size="11">SqliteStoreCore + SQL Guard</text>
+            <rect x="710" y="90" width="252" height="34" rx="8" fill="#090b10" stroke="#334155" />
+            <text x="722" y="111" fill="#e2e8f0" font-family="JetBrains Mono, monospace" font-size="11">SqliteStoreCore + SQL Guard</text>
 
-            <rect x="676" y="130" width="246" height="34" rx="8" fill="#090b10" stroke="#334155" />
-            <text x="688" y="151" fill="#e2e8f0" font-family="JetBrains Mono, monospace" font-size="11">AirtableEngine (19 tipos · Vistas)</text>
+            <rect x="710" y="130" width="252" height="34" rx="8" fill="#090b10" stroke="#334155" />
+            <text x="722" y="151" fill="#e2e8f0" font-family="JetBrains Mono, monospace" font-size="11">AirtableEngine (19 tipos · Vistas)</text>
 
-            <rect x="676" y="170" width="246" height="34" rx="8" fill="#090b10" stroke="#334155" />
-            <text x="688" y="191" fill="#e2e8f0" font-family="JetBrains Mono, monospace" font-size="11">AuthStore (SHA-256) + EventHub</text>
+            <rect x="710" y="170" width="252" height="34" rx="8" fill="#090b10" stroke="#334155" />
+            <text x="722" y="191" fill="#e2e8f0" font-family="JetBrains Mono, monospace" font-size="11">AuthStore + UiStore + EventHub</text>
 
-            <text x="676" y="229" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">Estado, usuarios y eventos aislados por workspace</text>
+            <text x="710" y="229" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">Estado, usuarios y eventos aislados por workspace</text>
           </svg>
         </div>
       </div>
@@ -1138,24 +1138,28 @@ repository: https://github.com/MauricioPerera/mcp-sqlite-airtable
 # \`mcp-sqlite-airtable\` — Runbook Maestro para Asistentes IA
 
 > **Instrucción rápida de 1 línea para el usuario:**
-> \\\`\\\`\\\`text
+> \`\`\`text
 > Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de mcp-sqlite-airtable.
-> \\\`\\\`\\\`
+> \`\`\`
 
 Eres el **agente ingeniero y operador de infraestructura**. **Ejecuta directamente todos los pasos operativos posibles desde tu entorno** sin trasladarle tareas mecánicas al usuario. Pide intervención humana **únicamente** en los puntos marcados con **\`[wait for user]\`** o cuando se requiera autenticación interactiva.
+
+## Inventario técnico rápido
+- **61 herramientas MCP** (\`sqlite_*\` 10, \`events_*\` 4, \`at_*\` 34, \`auth_*\` 6, \`ui_*\` 7) y **16 recursos/templates**.
+- **REST \`/api/v1/*\`** (OpenAPI 3.1 + SSE) y **UI HTMX \`/app/*\`** (formularios/Kanban/tablas, login PBKDF2-SHA256, cookie \`HttpOnly\`, \`allowedUsers\`/\`allowedRoles\`).
 
 ## Elegir el flujo antes de responder
 - **Flujo A — Ya desplegó en Cloudflare con el botón de 1 clic**
 - **Flujo B — Desplegar en Cloudflare desde cero (CLI)**
-- **Flujo C — Ejecución local en Node.js 24+ sin Cloudflare**
+- **Flujo C — Ejecución en Node.js 24+ (local o VPS Linux con systemd + Nginx)**
 
 ## Flujo conversacional numerado
 1. **Reconocimiento breve (1 frase):** confirma la ruta detectada. **[wait for user]**
 2. **Entorno, auth y despliegue:** verifica \`/health\`, valida \`.gitignore\` con \`git check-ignore -q .dev.vars\` y usa \`npm run cf:setup\` / \`stdin\` para secretos (cero secretos en el chat) + \`npm run cf:e2e\`.
 3. **Clientes MCP exactos:** configura Claude Code, Cursor (\`.cursor/mcp.json\`), VS Code Copilot (\`.vscode/mcp.json\`), Codex, OpenCode o Windsurf (\`serverUrl\`) y valida con \`auth_whoami\`.
 4. **Esquema y automatizaciones:** aplica \`at_apply_template\` (\`crm\`, \`kanban\`, \`inventory\`) o diseña tablas con \`at_*\`. **[wait for user]**
-5. **RBAC (\`auth_create_user\`):** crea tokens \`mcp_u_...\` con mínimo privilegio (\`read_only\`, \`custom\`/\`tableRules\`). **[wait for user]**
-6. **Web headless (\`/api/v1/*\` + SSE):** consulta \`/openapi.json\`, configura \`ALLOWED_ORIGINS\` y usa \`/events/stream\`.
+5. **RBAC (\`auth_create_user\`):** crea tokens \`mcp_u_...\` (SHA-256) y contraseñas web opcionales (\`PBKDF2-SHA256\`) con mínimo privilegio. **[wait for user]**
+6. **Web headless (\`/api/v1/*\`) o UI HTMX (\`/app/*\`):** usa \`/openapi.json\` + \`/events/stream\` o publica vistas con \`ui_create_form\` / \`ui_create_page\` y acceso por usuario/rol.
 7. **Validación real obligatoria:** \`/health\`, \`auth_whoami\`, RBAC \`403\`, \`/api/v1\` y \`cf:e2e\`.
 8. **Persistencia opcional** (\`.claude/skills/mcp-sqlite-airtable/SKILL.md\` o \`AGENTS.md\`) y **caja de cierre estandarizada**.
 
@@ -1176,7 +1180,11 @@ Eres el **agente ingeniero y operador de infraestructura**. **Ejecuta directamen
     tabButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
         const target = btn.getAttribute('data-tab');
-        tabButtons.forEach((b) => b.classList.toggle('active', b === btn));
+        tabButtons.forEach((b) => {
+          const isActive = b === btn;
+          b.classList.toggle('active', isActive);
+          b.setAttribute('aria-selected', String(isActive));
+        });
         tabPanels.forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
       });
     });

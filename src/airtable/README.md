@@ -1,0 +1,14 @@
+# `src/airtable/` — Motor Airtable Headless, Fórmulas AST y Automatizaciones
+
+Capa semántica rica sobre `SqliteStoreCore` que modela bases lógicas aisladas, 19 tipos de campo, vistas guardadas, fórmulas seguras, comentarios, CSV y automatizaciones reactivas.
+
+## Archivos (`6`)
+
+| Archivo | Rol y exportaciones clave |
+|---|---|
+| `types.ts` | Esquemas Zod v4 e interfaces para los 19 `AirtableFieldType`, `RollupAggregation`, `AirtableBase`, `AirtableTable`, `AirtableView`, `AirtableComment`, `AutomationTrigger`, `AutomationAction` y `AutomationRun`. |
+| `formulaEngine.ts` | Parser AST descendente recursivo (`MAX_AST_DEPTH = 64`) sin `eval`: `validateFormula`, `evaluateFormula`, `extractFormulaFieldRefs`, `renameFormulaFieldRef`. Soporta `{Campo}`, notación científica, aritmética/lógica/comparación (con `false` estricto en `<`/`>` con `null`) y 15 funciones (`IF`, `CONCAT`, `UPPER`, `LOWER`, `TRIM`, `LEN`, `ROUND`, `FLOOR`, `CEIL`, `ABS`, `MIN`, `MAX`, `SUM`, `COALESCE`, `IS_BLANK`). |
+| `fieldEngine.ts` | `isVirtualField`, `fieldTypeToSqliteType`, `validateAndSerializeFieldValue`, `validateAndSerializeRecord`, `hydrateRecords`, `serializeCsv`, `parseCsv`. Incluye validación calendario real para `date`, neutralización CWE-1236 de inyección CSV (`'`), e hidratación `link`/`lookup`/`rollup`/`formula`. |
+| `automationEngine.ts` | `AutomationEngine`, `resolveTemplateValue`. Persiste `_mcp_automations` y `_mcp_automation_runs` (poda a `1,000` ejecuciones/regla), evalúa triggers reactivos, interpola `{{after.*}}`/`{{before.*}}`/`{{event.*}}`, corta bucles con `maxDepth` (`1..20`) y encola webhooks vía `EventHub`. |
+| `templates.ts` | `BaseTemplateIdSchema`, `listBaseTemplates`, `applyBaseTemplate`: despliega esquemas completos para `crm`, `kanban` e `inventory`. |
+| `airtableEngine.ts` | `AirtableEngine`: administra `_mcp_bases`, `_mcp_tables` (`default` sin prefijo; otras bases `<baseId>__<slug>`), `_mcp_fields`, `_mcp_views`, `_mcp_comments`, índices únicos parciales determinísticos, cascadas de renombrado en vistas/fórmulas, `upsertRecord`, lotes, `searchRecords` (con pre-filtro RBAC `filterTable`), `getLinkTargetTables`, `exportTable` e `importRecords`. |

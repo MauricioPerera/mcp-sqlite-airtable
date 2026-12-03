@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Agent, getAgentByName } from 'agents';
 import { createMcpHandler } from 'agents/mcp/server';
 import {
@@ -31,7 +32,39 @@ export interface Env {
 const WORKSPACE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const ALLOWED_CORS_METHODS = 'GET, POST, PATCH, PUT, DELETE, OPTIONS';
 const ALLOWED_CORS_HEADERS =
-  'Content-Type, Accept, Authorization, Last-Event-ID, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name, X-Workspace-Id';
+  'Content-Type, Accept, Authorization, Last-Event-ID, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name, X-Workspace-Id, X-CSRF-Token';
+
+export function isAllowedHostname(
+  request: Request,
+  rawAllowedHostnames: string | undefined,
+): boolean {
+  const trimmed = rawAllowedHostnames?.trim();
+  if (!trimmed) return true;
+  const allowed = new Set(
+    trimmed
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase().replace(/:\d+$/, ''))
+      .filter(Boolean),
+  );
+  if (allowed.size === 0) return true;
+
+  let reqHostname = '';
+  try {
+    reqHostname = new URL(request.url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  const hostHeader = request.headers.get('host')?.trim();
+  if (hostHeader) {
+    try {
+      const parsedHost = new URL(`http://${hostHeader}`).hostname.toLowerCase();
+      if (!allowed.has(parsedHost)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return allowed.has(reqHostname);
+}
 
 export interface ParsedAllowedOrigins {
   wildcard: boolean;
@@ -315,10 +348,76 @@ export class AirtableMcpAgent extends Agent<Env> {
   }
 
   override async onRequest(request: Request): Promise<Response> {
-    const { store, hub, airtable, authStore, uiStore, mcpHandler } = this.ensureRuntime();
-    const url = new URL(request.url);
     const corsHeaders = resolveCorsHeaders(request, this.env.ALLOWED_ORIGINS);
+    if (!isAllowedHostname(request, this.env.ALLOWED_HOSTNAMES)) {
+      return withCorsHeaders(
+        Response.json(
+          { error: 'Forbidden', message: 'Host header not allowed.' },
+          { status: 403 },
+        ),
+        corsHeaders,
+      );
+    }
+
+    const url = new URL(request.url);
     const isUiRoute = url.pathname === '/app' || url.pathname.startsWith('/app/');
+
+    if (!this.runtime) {
+      const authHeader = request.headers.get('authorization');
+      const rawBearer = extractBearerToken(authHeader);
+      if (isUiRoute && !rawBearer) {
+        try {
+          const storage = this.ctx.storage as unknown as DurableObjectStorageLike;
+          const rows = storage.sql
+            .exec<{ name: string }>(
+              `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '_mcp_ui_pages'`,
+            )
+            .toArray();
+          if (rows.length === 0) {
+            return withCorsHeaders(
+              new Response('<h1>404 Not Found</h1><p>Workspace UI not initialized.</p>', {
+                status: 404,
+                headers: {
+                  'content-type': 'text/html; charset=utf-8',
+                  'cache-control': 'no-store',
+                  'x-content-type-options': 'nosniff',
+                },
+              }),
+              corsHeaders,
+            );
+          }
+        } catch {
+          // Fallback to runtime initialization if mock storage differs
+        }
+      } else if (rawBearer && rawBearer.startsWith(USER_TOKEN_PREFIX)) {
+        const isRootSecret =
+          Boolean(this.env.MCP_API_TOKEN) &&
+          (await verifyBearerToken(authHeader, this.env.MCP_API_TOKEN!));
+        if (!isRootSecret) {
+          try {
+            const storage = this.ctx.storage as unknown as DurableObjectStorageLike;
+            const rows = storage.sql
+              .exec<{ name: string }>(
+                `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '_mcp_users'`,
+              )
+              .toArray();
+            if (rows.length === 0) {
+              return withCorsHeaders(
+                Response.json(
+                  { error: 'Unauthorized', message: 'Valid Bearer token required.' },
+                  { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } },
+                ),
+                corsHeaders,
+              );
+            }
+          } catch {
+            // Fallback to runtime initialization if mock storage differs
+          }
+        }
+      }
+    }
+
+    const { store, hub, airtable, authStore, uiStore, mcpHandler } = this.ensureRuntime();
 
     const auth = await this.resolvePrincipal(request, authStore, isUiRoute);
     if (!auth.ok) {
@@ -326,18 +425,32 @@ export class AirtableMcpAgent extends Agent<Env> {
     }
 
     if (isUiRoute) {
-      const response = await handleUiRequest(request, {
-        uiStore,
-        store,
-        airtable,
-        hub,
-        authStore,
-        principal: auth.principal,
-        verifyRootToken: (token) =>
-          Boolean(this.env.MCP_API_TOKEN) &&
-          verifyBearerToken(`Bearer ${token}`, this.env.MCP_API_TOKEN!),
-      });
-      return withCorsHeaders(response, corsHeaders);
+      const rootSecretFp = this.env.MCP_API_TOKEN
+        ? createHash('sha256').update(this.env.MCP_API_TOKEN, 'utf8').digest('hex')
+        : undefined;
+      try {
+        const response = await handleUiRequest(request, {
+          uiStore,
+          store,
+          airtable,
+          hub,
+          authStore,
+          principal: auth.principal,
+          verifyRootToken: (token) =>
+            Boolean(this.env.MCP_API_TOKEN) &&
+            verifyBearerToken(`Bearer ${token}`, this.env.MCP_API_TOKEN!),
+          getRootSecretFingerprint: () => rootSecretFp,
+        });
+        return withCorsHeaders(response, corsHeaders);
+      } catch {
+        return withCorsHeaders(
+          new Response('<h1>500 Internal Error</h1>', {
+            status: 500,
+            headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+          }),
+          corsHeaders,
+        );
+      }
     }
 
     const effectivePrincipal = auth.principal ?? ROOT_ADMIN_PRINCIPAL;
@@ -399,7 +512,7 @@ export class AirtableMcpAgent extends Agent<Env> {
 }
 
 export type WorkspaceRouteResult =
-  | { ok: true; workspaceId: string; targetUrl: URL; uiBasePath: string }
+  | { ok: true; workspaceId: string; targetUrl: URL; uiBasePath: string; apiBasePath: string }
   | { ok: false; status: 400; error: string };
 
 export function resolveWorkspaceRoute(request: Request): WorkspaceRouteResult {
@@ -421,11 +534,20 @@ export function resolveWorkspaceRoute(request: Request): WorkspaceRouteResult {
       workspaceId: match[1],
       targetUrl,
       uiBasePath: `/w/${match[1]}/app`,
+      apiBasePath: `/w/${match[1]}/api/v1`,
     };
   }
 
   const rawHeader = request.headers.get('x-workspace-id');
   if (rawHeader !== null) {
+    if (url.pathname === '/app' || url.pathname.startsWith('/app/')) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'X-Workspace-Id header is not supported on /app routes; use /w/<workspaceId>/app/...',
+      };
+    }
     const trimmed = rawHeader.trim();
     if (!trimmed || !WORKSPACE_ID_RE.test(trimmed)) {
       return {
@@ -435,15 +557,30 @@ export function resolveWorkspaceRoute(request: Request): WorkspaceRouteResult {
           'Invalid X-Workspace-Id header. Expected 1-64 characters matching [A-Za-z0-9_-].',
       };
     }
-    return { ok: true, workspaceId: trimmed, targetUrl: url, uiBasePath: '/app' };
+    return {
+      ok: true,
+      workspaceId: trimmed,
+      targetUrl: url,
+      uiBasePath: '/app',
+      apiBasePath: '/api/v1',
+    };
   }
 
-  return { ok: true, workspaceId: 'default', targetUrl: url, uiBasePath: '/app' };
+  return { ok: true, workspaceId: 'default', targetUrl: url, uiBasePath: '/app', apiBasePath: '/api/v1' };
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const corsHeaders = resolveCorsHeaders(request, env.ALLOWED_ORIGINS);
+    if (!isAllowedHostname(request, env.ALLOWED_HOSTNAMES)) {
+      return withCorsHeaders(
+        Response.json(
+          { error: 'Forbidden', message: 'Host header not allowed.' },
+          { status: 403 },
+        ),
+        corsHeaders,
+      );
+    }
 
     if (request.method === 'OPTIONS') {
       if (request.headers.get('origin') && Object.keys(corsHeaders).length === 0) {
@@ -527,12 +664,24 @@ export default {
         ? request
         : new Request(route.targetUrl.toString(), request);
 
+    const isApiRoute =
+      route.targetUrl.pathname === '/api/v1' || route.targetUrl.pathname.startsWith('/api/v1/');
+
     let forwarded = baseRequest;
-    if (isUiRoute || request.headers.has('x-ui-base-path')) {
+    if (
+      isUiRoute ||
+      isApiRoute ||
+      request.headers.has('x-ui-base-path') ||
+      request.headers.has('x-api-base-path')
+    ) {
       const forwardHeaders = new Headers(baseRequest.headers);
       forwardHeaders.delete('x-ui-base-path');
+      forwardHeaders.delete('x-api-base-path');
       if (isUiRoute) {
         forwardHeaders.set('x-ui-base-path', route.uiBasePath);
+      }
+      if (isApiRoute) {
+        forwardHeaders.set('x-api-base-path', route.apiBasePath);
       }
       forwarded = new Request(baseRequest, { headers: forwardHeaders });
     }

@@ -94,7 +94,7 @@ export const ROOT_ADMIN_PRINCIPAL: AuthPrincipal = {
   permissions: ROOT_ADMIN_PERMISSIONS,
 };
 
-function dedupeStrings(items: string[], fallback: string[]): string[] {
+function dedupeStrings(items: string[], fallback: string[] = []): string[] {
   const cleaned = [...new Set(items.map((s) => s.trim()).filter(Boolean))];
   return cleaned.length > 0 ? cleaned : fallback;
 }
@@ -122,16 +122,17 @@ export function buildPermissionsFromRole(
       break;
   }
 
-  const actions = overrides?.actions
+  const actions = overrides?.actions !== undefined
     ? [...new Set(overrides.actions)]
     : defaultActions;
 
-  const allowedBases = overrides?.allowedBases
-    ? dedupeStrings(overrides.allowedBases, ['*'])
+  // Fail-closed: if caller explicitly passes [], preserve empty deny-all list rather than widening to ['*']
+  const allowedBases = overrides?.allowedBases !== undefined
+    ? dedupeStrings(overrides.allowedBases, [])
     : ['*'];
 
-  const allowedTables = overrides?.allowedTables
-    ? dedupeStrings(overrides.allowedTables, ['*'])
+  const allowedTables = overrides?.allowedTables !== undefined
+    ? dedupeStrings(overrides.allowedTables, [])
     : ['*'];
 
   const tableRules = (overrides?.tableRules ?? []).map((rule) => ({
@@ -223,12 +224,43 @@ function findMatchingTableRule(
   return tableRules.find((r) => r.table === '*');
 }
 
+export function isGlobalAdminPrincipal(principal: AuthPrincipal): boolean {
+  if (principal.isRootAdmin) return true;
+  const perms = principal.permissions;
+  return (
+    perms.actions.includes('admin') &&
+    perms.allowedBases.includes('*') &&
+    perms.allowedTables.includes('*') &&
+    perms.tableRules.length === 0
+  );
+}
+
+export function hasUnrestrictedTableScope(
+  principal: AuthPrincipal,
+  requiredActions: PermissionAction[] = [],
+  baseId?: string,
+): boolean {
+  if (isGlobalAdminPrincipal(principal)) return true;
+  const perms = principal.permissions;
+  if (baseId) {
+    if (!matchesBaseList(perms.allowedBases, baseId)) return false;
+  } else if (!perms.allowedBases.includes('*')) {
+    return false;
+  }
+  if (!perms.allowedTables.includes('*')) return false;
+  for (const act of requiredActions) {
+    if (!perms.actions.includes(act)) return false;
+    if (perms.tableRules.some((r) => !r.actions.includes(act))) return false;
+  }
+  return true;
+}
+
 export function canPerform(
   principal: AuthPrincipal,
   action: PermissionAction,
   scope?: PermissionScope,
 ): boolean {
-  if (principal.isRootAdmin) {
+  if (isGlobalAdminPrincipal(principal)) {
     return true;
   }
 
@@ -244,12 +276,11 @@ export function canPerform(
 
   const perms = principal.permissions;
 
-  if (perms.actions.includes('admin') && perms.allowedBases.includes('*') && perms.allowedTables.includes('*')) {
-    return true;
-  }
-
   if (action === 'admin') {
-    return perms.actions.includes('admin');
+    // Unscoped admin checks (e.g. auth_* user management) require a global unrestricted admin
+    if (!normalizedScope.baseId && !normalizedScope.table && !normalizedScope.physicalTable) {
+      return false;
+    }
   }
 
   if (normalizedScope.baseId && !matchesBaseList(perms.allowedBases, normalizedScope.baseId)) {
@@ -271,6 +302,8 @@ export function canPerform(
     if (!matchesTableList(perms.allowedTables, normalizedScope)) {
       return false;
     }
+  } else if (action === 'admin' && (!perms.allowedTables.includes('*') || perms.tableRules.length > 0)) {
+    return false;
   }
 
   return perms.actions.includes(action);
