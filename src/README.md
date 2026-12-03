@@ -1,6 +1,6 @@
 # `src/` — Mapa de Arquitectura del Código Fuente
 
-Código fuente TypeScript (ESM, target `ES2023`) de **`mcp-sqlite-events-server`** para ejecución dual en **Node.js `>= 24.0.0`** y **Cloudflare Workers + Durable Objects SQLite**.
+Código fuente TypeScript (ESM, target `ES2023`) de **AgentBase** (`agentbase` / repo `mcp-sqlite-airtable`) para ejecución dual en **Node.js `>= 24.0.0`** y **Cloudflare Workers + Durable Objects SQLite**.
 
 ## Estructura de módulos (`40` archivos `.ts` en `10` directorios)
 

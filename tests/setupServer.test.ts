@@ -214,7 +214,7 @@ describe('Interfaz local de configuración MCP_API_TOKEN (src/setup)', () => {
     });
     expect(htmlRes.status).toBe(200);
     expect(htmlRes.headers['content-security-policy']).toContain("frame-ancestors 'none'");
-    expect(htmlRes.body).toContain('Configurar Token MCP para Cloudflare');
+    expect(htmlRes.body).toContain('AgentBase · Configurar Token MCP en Cloudflare');
     const patternMatch = /id="workerNameInput"[^>]*pattern="([^"]+)"/.exec(htmlRes.body);
     expect(patternMatch?.[1]).toBe('[a-z0-9][a-z0-9\\-]{0,62}');
     expect(() => new RegExp(patternMatch![1], 'v')).not.toThrow();

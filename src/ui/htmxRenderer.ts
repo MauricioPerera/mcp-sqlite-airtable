@@ -608,7 +608,7 @@ export function renderLoginPage(opts: {
     </main>`;
 
   return wrapDocument({
-    title: 'Iniciar sesión — Vistas HTMX',
+    title: 'Iniciar sesión — AgentBase',
     accent: '#f38020',
     mode: 'dark',
     body,
@@ -636,15 +636,15 @@ export function renderIndexPage(
     .join('');
 
   return wrapDocument({
-    title: 'Aplicaciones y Vistas HTMX',
+    title: 'AgentBase — Aplicaciones y Vistas',
     accent: '#f38020',
     mode: 'dark',
     body: `
       <main class="shell">
         <div class="topbar">
           <div>
-            <h1>Vistas y Formularios HTMX</h1>
-            <p class="subtitle">Interfaces generadas y gobernadas desde MCP sobre SQLite / Airtable Headless.</p>
+            <h1>AgentBase · Vistas y Formularios</h1>
+            <p class="subtitle">Interfaces HTMX generadas y gobernadas por agentes vía MCP sobre SQLite.</p>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <span class="badge badge-soft">${pages.length} activas</span>

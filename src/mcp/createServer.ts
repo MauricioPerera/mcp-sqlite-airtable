@@ -59,7 +59,7 @@ export function createSqliteMcpServer(
 
   const mcp = new McpServer(
     {
-      name: 'mcp-sqlite-events-server',
+      name: 'agentbase',
       version: '1.0.0',
     },
     {

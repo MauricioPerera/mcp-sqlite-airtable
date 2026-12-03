@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>mcp-sqlite-airtable — Base SQLite estilo Airtable para Agentes IA y Webs Headless en Cloudflare</title>
+  <title>AgentBase — Base Relacional, HTMX UI y Eventos en Vivo para Agentes IA</title>
   <meta
     name="description"
-    content="Servidor MCP 2026-07-28 + API REST/SSE Headless + RBAC multi-agente sobre Cloudflare Durable Objects SQLite y Node.js. Despliega en 1 clic o deja que tu IA se haga cargo con PROMPT.md."
+    content="AgentBase (mcp-sqlite-airtable): Servidor MCP 2026-07-28 + Vistas HTMX + API REST/SSE Headless + RBAC multi-agente sobre Cloudflare Durable Objects SQLite y Node.js 24+."
   />
-  <meta property="og:title" content="mcp-sqlite-airtable — MCP 2026-07-28 + Airtable Headless en Cloudflare" />
+  <meta property="og:title" content="AgentBase — Base Relacional y HTMX UI para Agentes IA en Cloudflare" />
   <meta
     property="og:description"
     content="64 herramientas MCP, 16 recursos, 19 tipos de campo, vistas HTMX (/app/*), RBAC granular con PBKDF2, API REST OpenAPI 3.1 y eventos SSE sobre Durable Objects SQLite o Node.js 24+."
@@ -684,8 +684,8 @@
   <header class="nav">
     <div class="container nav-inner">
       <a class="brand" href="#top">
-        <span class="brand-mark">M</span>
-        <span>mcp-sqlite-airtable</span>
+        <span class="brand-mark">A</span>
+        <span>AgentBase</span>
       </a>
       <nav class="nav-links" aria-label="Navegación principal">
         <a href="#capacidades">Capacidades</a>
@@ -713,7 +713,7 @@
             MCP 2026-07-28 · Cloudflare Durable Objects · Node/VPS · HTMX UI + REST/SSE
           </span>
           <h1>
-            Tu base estilo Airtable para
+            AgentBase: tu base relacional para
             <span class="gradient-text">Agentes IA, HTMX UI y Webs Headless</span>
           </h1>
           <p class="hero-sub">
@@ -1113,7 +1113,7 @@ npm start -- --transport http --db ./data/mcp.sqlite</code></pre>
   <footer>
     <div class="container footer-inner">
       <div>
-        <strong>mcp-sqlite-airtable</strong> · Licencia MIT · Protocolo MCP <code>2026-07-28</code>
+        <strong>AgentBase</strong> (<code>mcp-sqlite-airtable</code>) · Licencia MIT · Protocolo MCP <code>2026-07-28</code>
       </div>
       <div class="footer-links">
         <a href="https://github.com/MauricioPerera/mcp-sqlite-airtable" target="_blank" rel="noopener noreferrer">Repositorio GitHub</a>
@@ -1126,20 +1126,20 @@ npm start -- --transport http --db ./data/mcp.sqlite</code></pre>
 
   <script>
     const ONE_LINER_PROMPT =
-      'Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de mcp-sqlite-airtable.';
+      'Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de AgentBase (mcp-sqlite-airtable).';
 
     const FALLBACK_PROMPT = `---
-name: mcp-sqlite-airtable-setup
-description: Despliega, configura, modela bases/tablas estilo Airtable, crea usuarios/tokens RBAC multi-agente y conecta una web headless o clientes MCP contra mcp-sqlite-airtable en Cloudflare Workers + Durable Objects SQLite (o Node.js 24+).
+name: agentbase-setup
+description: Despliega, configura, modela bases/tablas estilo Airtable, crea usuarios/tokens RBAC multi-agente y conecta una web headless o clientes MCP contra AgentBase (mcp-sqlite-airtable) en Cloudflare Workers + Durable Objects SQLite (o Node.js 24+).
 canonical_url: https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md
 repository: https://github.com/MauricioPerera/mcp-sqlite-airtable
 ---
 
-# \`mcp-sqlite-airtable\` — Runbook Maestro para Asistentes IA
+# \`AgentBase\` — Runbook Maestro para Asistentes IA
 
 > **Instrucción rápida de 1 línea para el usuario:**
 > \`\`\`text
-> Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de mcp-sqlite-airtable.
+> Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de AgentBase (mcp-sqlite-airtable).
 > \`\`\`
 
 Eres el **agente ingeniero y operador de infraestructura**. **Ejecuta directamente todos los pasos operativos posibles desde tu entorno** sin trasladarle tareas mecánicas al usuario. Pide intervención humana **únicamente** en los puntos marcados con **\`[wait for user]\`** o cuando se requiera autenticación interactiva.
@@ -1161,7 +1161,7 @@ Eres el **agente ingeniero y operador de infraestructura**. **Ejecuta directamen
 5. **RBAC (\`auth_create_user\`):** crea tokens \`mcp_u_...\` (SHA-256) y contraseñas web opcionales (\`PBKDF2-SHA256\`) con mínimo privilegio. **[wait for user]**
 6. **Web headless (\`/api/v1/*\`) o UI HTMX (\`/app/*\`):** usa \`/openapi.json\` + \`/events/stream\` o publica vistas con \`ui_create_form\` / \`ui_create_page\` y acceso por usuario/rol.
 7. **Validación real obligatoria:** \`/health\`, \`auth_whoami\`, RBAC \`403\`, \`/api/v1\` y \`cf:e2e\`.
-8. **Persistencia opcional** (\`.claude/skills/mcp-sqlite-airtable/SKILL.md\` o \`AGENTS.md\`) y **caja de cierre estandarizada**.
+8. **Persistencia opcional** (\`.claude/skills/agentbase/SKILL.md\` o \`AGENTS.md\`) y **caja de cierre estandarizada**.
 
 ## Cosas que NO debes hacer
 - No pidas tokens en archivos versionados ni los imprimas en logs.

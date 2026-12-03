@@ -1,15 +1,15 @@
 ---
-name: mcp-sqlite-airtable-setup
-description: Despliega, configura, modela bases/tablas estilo Airtable, crea usuarios/tokens RBAC multi-agente y conecta una web headless o clientes MCP contra mcp-sqlite-airtable en Cloudflare Workers + Durable Objects SQLite (o Node.js 24+).
+name: agentbase-setup
+description: Despliega, configura, modela bases/tablas estilo Airtable, crea usuarios/tokens RBAC multi-agente y conecta una web headless o clientes MCP contra AgentBase (mcp-sqlite-airtable) en Cloudflare Workers + Durable Objects SQLite (o Node.js 24+).
 canonical_url: https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md
 repository: https://github.com/MauricioPerera/mcp-sqlite-airtable
 ---
 
-# `mcp-sqlite-airtable` — Runbook Maestro para Asistentes IA
+# `AgentBase` — Runbook Maestro para Asistentes IA
 
 > **Instrucción rápida de 1 línea para el usuario:**
 > ```text
-> Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de mcp-sqlite-airtable.
+> Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de AgentBase (mcp-sqlite-airtable).
 > ```
 > También puedes pegar este archivo completo y rellenar únicamente el bloque **`## Lo que quiero construir`** al final.
 
@@ -81,14 +81,14 @@ Elige un `<workspace>` claro (`crm`, `cms`, `ops`, `erp`). Configura el archivo 
 
 - **Claude Code** (CLI):
   ```bash
-  claude mcp add --transport http mcp-sqlite-airtable "https://<mi-worker>.workers.dev/w/<workspace>/mcp" \
+  claude mcp add --transport http agentbase "https://<mi-worker>.workers.dev/w/<workspace>/mcp" \
     --header "Authorization: Bearer \${MCP_API_TOKEN}"
   ```
 - **Cursor** (`.cursor/mcp.json`):
   ```json
   {
     "mcpServers": {
-      "mcp-sqlite-airtable": {
+      "agentbase": {
         "url": "https://<mi-worker>.workers.dev/w/<workspace>/mcp",
         "headers": {
           "Authorization": "Bearer ${MCP_API_TOKEN}"
@@ -101,7 +101,7 @@ Elige un `<workspace>` claro (`crm`, `cms`, `ops`, `erp`). Configura el archivo 
   ```json
   {
     "servers": {
-      "mcp-sqlite-airtable": {
+      "agentbase": {
         "type": "http",
         "url": "https://<mi-worker>.workers.dev/w/<workspace>/mcp",
         "headers": {
@@ -113,11 +113,11 @@ Elige un `<workspace>` claro (`crm`, `cms`, `ops`, `erp`). Configura el archivo 
   ```
 - **Codex** (CLI):
   ```bash
-  codex mcp add mcp-sqlite-airtable --url "https://<mi-worker>.workers.dev/w/<workspace>/mcp" --bearer-token-env-var MCP_API_TOKEN
+  codex mcp add agentbase --url "https://<mi-worker>.workers.dev/w/<workspace>/mcp" --bearer-token-env-var MCP_API_TOKEN
   ```
 - **OpenCode** (`~/.config/opencode/opencode.jsonc`, clave `"mcp"`):
   ```json
-  "mcp-sqlite-airtable": {
+  "agentbase": {
     "type": "remote",
     "url": "https://<mi-worker>.workers.dev/w/<workspace>/mcp",
     "enabled": true,
@@ -129,7 +129,7 @@ Elige un `<workspace>` claro (`crm`, `cms`, `ops`, `erp`). Configura el archivo 
 - **Windsurf / Devin Desktop** (`~/.codeium/windsurf/mcp_config.json`, usa `serverUrl` en lugar de `url`):
   ```json
   "mcpServers": {
-    "mcp-sqlite-airtable": {
+    "agentbase": {
       "serverUrl": "https://<mi-worker>.workers.dev/w/<workspace>/mcp",
       "headers": {
         "Authorization": "Bearer ${MCP_API_TOKEN}"
@@ -232,11 +232,11 @@ Si alguna verificación real no pudo ejecutarse, repórtalo explícitamente como
 
 ### 8. Persistencia opcional y cierre estandarizado
 
-1. Pregunta al usuario si desea guardar esta guía como skill o instrucción reutilizable en su proyecto (`.claude/skills/mcp-sqlite-airtable/SKILL.md` o `AGENTS.md`). **[wait for user]**
+1. Pregunta al usuario si desea guardar esta guía como skill o instrucción reutilizable en su proyecto (`.claude/skills/agentbase/SKILL.md` o `AGENTS.md`). **[wait for user]**
 2. Al finalizar todo el flujo, entrega siempre esta caja de cierre con el estado real verificado:
 
 ```text
-┌─ mcp-sqlite-airtable Setup Complete ─────────────────┐
+┌─ AgentBase Setup Complete ───────────────────────────┐
 │  ✓ Runtime     <Cloudflare Worker / Node.js local>   │
 │  ✓ Workspace   <workspace> (<URL>)                   │
 │  ✓ MCP Client  <cliente(s) configurado(s)>           │
@@ -257,7 +257,7 @@ Si alguna verificación real no pudo ejecutarse, repórtalo explícitamente como
 
 ## Frontera de alcance (`Hard scope boundary`)
 
-Limítate a desplegar, conectar MCP, modelar esquema/automatizaciones en `mcp-sqlite-airtable`, configurar RBAC (`auth_*`) y conectar `/api/v1/*`:
+Limítate a desplegar, conectar MCP, modelar esquema/automatizaciones en `AgentBase`, configurar RBAC (`auth_*`) y conectar `/api/v1/*`:
 - **No** agregues bases de datos externas (D1/Postgres/Supabase), colas o infraestructura ajena salvo que el usuario lo pida explícitamente.
 - **No** refactorices código no relacionado del proyecto del usuario ni cambies su framework frontend.
 

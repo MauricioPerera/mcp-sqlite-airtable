@@ -319,7 +319,7 @@ describe('Cloudflare Worker (AirtableMcpAgent + createMcpHandler + DurableObject
     const initJson = (await initRes.json()) as {
       result: Record<string, unknown>;
     };
-    expect(JSON.stringify(initJson.result)).toContain('mcp-sqlite-events-server');
+    expect(JSON.stringify(initJson.result)).toContain('agentbase');
     expect(JSON.stringify(initJson.result)).toContain('2026-07-28');
 
     // 2. Crear base/tabla/registro Airtable en workspace alpha

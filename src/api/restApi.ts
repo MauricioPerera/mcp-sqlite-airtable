@@ -377,10 +377,10 @@ function buildOpenApiSpec(origin: string, basePath = '/api/v1') {
   return {
     openapi: '3.1.0',
     info: {
-      title: 'MCP SQLite + Airtable Headless REST API',
+      title: 'AgentBase REST & SSE API',
       version: '1.0.0',
       description:
-        'API REST y SSE para consumir datos, vistas y eventos en tiempo real desde frontends headless u otros clientes, bajo el mismo control RBAC que el servidor MCP.',
+        'API REST y SSE de AgentBase para consumir datos, snapshots, vistas y eventos en tiempo real desde frontends headless u otros clientes, bajo el mismo control RBAC que el servidor MCP.',
     },
     servers: [{ url: `${origin}${basePath}` }],
     components: {

@@ -1,10 +1,10 @@
-# Servidor MCP SQLite Headless (Estilo Airtable + Eventos `2026-07-28`)
+# AgentBase — Base Relacional, HTMX UI y Eventos en Vivo para Agentes IA
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/MauricioPerera/mcp-sqlite-airtable)
 
 **[Landing Page y Docs Interactivas](https://mauricioperera.github.io/mcp-sqlite-airtable/)** · **[Prompt listo para tu IA (`PROMPT.md`)](PROMPT.md)** · **[Arquitectura Formal](docs/ARCHITECTURE.md)**
 
-Servidor **Model Context Protocol (MCP)** implementado en TypeScript sobre la especificación **`2026-07-28`** (`@modelcontextprotocol/server@2.4.0`, `@modelcontextprotocol/node@2.1.2`, `@modelcontextprotocol/client@2.4.0`, Zod v4), con soporte dual para **Node.js local (`node:sqlite` en modo WAL)** y **Cloudflare Workers + Durable Objects SQLite (`agents` SDK)**.
+**AgentBase** (`agentbase` · repositorio `mcp-sqlite-airtable`) es un servidor **Model Context Protocol (MCP)** implementado en TypeScript sobre la especificación **`2026-07-28`** (`@modelcontextprotocol/server@2.4.0`, `@modelcontextprotocol/node@2.1.2`, `@modelcontextprotocol/client@2.4.0`, Zod v4), con soporte dual para **Node.js local (`node:sqlite` en modo WAL)** y **Cloudflare Workers + Durable Objects SQLite (`agents` SDK)**.
 
 ---
 
@@ -14,7 +14,7 @@ Servidor **Model Context Protocol (MCP)** implementado en TypeScript sobre la es
 2. **Deja que una IA se haga cargo (estilo `prompt.md` de Cloudflare):** pega esta instrucción de 1 línea en Antigravity, Claude Code, Cursor, Codex, OpenCode o Windsurf (o copia [`PROMPT.md`](PROMPT.md) completo desde la [Landing Page](https://mauricioperera.github.io/mcp-sqlite-airtable/)):
 
 ```text
-Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de mcp-sqlite-airtable.
+Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de AgentBase (mcp-sqlite-airtable).
 ```
 
 ---
@@ -62,7 +62,7 @@ Otros scripts y binarios incluidos en [package.json](package.json):
 - `npm run dev` / `npm run dev:client`: ejecuta el servidor o cliente directamente con `tsx` en desarrollo.
 - `npm run cf:build`, `npm run cf:dev`, `npm run cf:deploy`: atajos al CLI global `cf` usando [cloudflare.config.ts](cloudflare.config.ts).
 - `npm run cf:build:local`, `npm run cf:dev:local`: ejecuta el delegado local (`cf-wrangler.js`) directamente sobre [cloudflare.config.ts](cloudflare.config.ts) sin crear `wrangler.jsonc`.
-- Binarios (`bin`): `mcp-sqlite-events-server` ([src/index.ts](src/index.ts)) y `mcp-sqlite-log-client` ([src/client/cli.ts](src/client/cli.ts)).
+- Binarios (`bin`): `agentbase` / `mcp-sqlite-events-server` ([src/index.ts](src/index.ts)) y `agentbase-log-client` / `mcp-sqlite-log-client` ([src/client/cli.ts](src/client/cli.ts)).
 
 ---
 
