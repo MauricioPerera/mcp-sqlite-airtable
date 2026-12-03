@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, pbkdf2Sync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { SqlDriver } from '../db/sqlDriver.js';
 import {
   buildPermissionsFromRole,
@@ -26,6 +26,7 @@ interface RawUserRow extends Record<string, unknown> {
   created_at: string;
   updated_at: string;
   last_used_at: string | null;
+  password_hash?: string | null;
 }
 
 export interface CreateUserInput {
@@ -36,6 +37,7 @@ export interface CreateUserInput {
   expiresAt?: string;
   enabled?: boolean;
   createdBy?: string;
+  password?: string;
 }
 
 export interface UpdateUserInput {
@@ -44,9 +46,12 @@ export interface UpdateUserInput {
   permissions?: UserPermissionsOverride;
   enabled?: boolean;
   expiresAt?: string | null;
+  password?: string | null;
 }
 
 const USER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{1,63}$/;
+const PBKDF2_ITERATIONS = 100_000;
+const PBKDF2_KEYLEN = 32;
 
 export function hashUserToken(rawToken: string): string {
   return createHash('sha256').update(rawToken, 'utf8').digest('hex');
@@ -54,6 +59,31 @@ export function hashUserToken(rawToken: string): string {
 
 export function generateUserToken(): string {
   return `${USER_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;
+}
+
+export function hashUserPassword(password: string): string {
+  if (password.length < 8 || password.length > 128) {
+    throw new Error('La contraseña debe tener entre 8 y 128 caracteres.');
+  }
+  const salt = randomBytes(16).toString('hex');
+  const derived = pbkdf2Sync(password, salt, PBKDF2_ITERATIONS, PBKDF2_KEYLEN, 'sha256').toString('hex');
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${salt}$${derived}`;
+}
+
+export function verifyUserPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') {
+    return false;
+  }
+  const iterations = Number(parts[1]);
+  const salt = parts[2];
+  const expectedHex = parts[3];
+  if (!Number.isInteger(iterations) || iterations < 10_000 || !salt || !/^[0-9a-f]+$/i.test(expectedHex)) {
+    return false;
+  }
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  const actualBuf = pbkdf2Sync(password, salt, iterations, expectedBuf.length, 'sha256');
+  return timingSafeEqual(actualBuf, expectedBuf);
 }
 
 export class AuthStore {
@@ -76,11 +106,17 @@ export class AuthStore {
         "created_by" TEXT,
         "created_at" TEXT NOT NULL,
         "updated_at" TEXT NOT NULL,
-        "last_used_at" TEXT
+        "last_used_at" TEXT,
+        "password_hash" TEXT
       );
       CREATE INDEX IF NOT EXISTS "_idx_mcp_users_token_hash"
         ON "_mcp_users" ("token_hash");
     `);
+
+    const cols = this.driver.all<{ name: string }>(`PRAGMA table_info("_mcp_users")`);
+    if (!cols.some((c) => c.name === 'password_hash')) {
+      this.driver.exec(`ALTER TABLE "_mcp_users" ADD COLUMN "password_hash" TEXT;`);
+    }
   }
 
   private parseRow(raw: RawUserRow): UserRecord {
@@ -99,6 +135,7 @@ export class AuthStore {
       createdAt: raw.created_at,
       updatedAt: raw.updated_at,
       lastUsedAt: raw.last_used_at ?? undefined,
+      hasPassword: Boolean(raw.password_hash),
     };
   }
 
@@ -127,6 +164,8 @@ export class AuthStore {
     }
 
     const permissions = buildPermissionsFromRole(input.role, input.permissions);
+    const passwordHash =
+      input.password !== undefined ? hashUserPassword(input.password) : null;
     const token = generateUserToken();
     const tokenHash = hashUserToken(token);
     const tokenPrefix = token.slice(0, 14);
@@ -135,8 +174,8 @@ export class AuthStore {
 
     this.driver.run(
       `INSERT INTO "_mcp_users"
-       ("id", "name", "description", "token_hash", "token_prefix", "role", "permissions_json", "enabled", "expires_at", "created_by", "created_at", "updated_at")
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ("id", "name", "description", "token_hash", "token_prefix", "role", "permissions_json", "enabled", "expires_at", "created_by", "created_at", "updated_at", "password_hash")
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       safeName,
       input.description?.trim() || null,
@@ -149,6 +188,7 @@ export class AuthStore {
       input.createdBy ?? null,
       now,
       now,
+      passwordHash,
     );
 
     const user = this.getUserByNameOrId(id)!;
@@ -207,18 +247,36 @@ export class AuthStore {
       updates.description === undefined ? current.description ?? null : updates.description.trim() || null;
     const now = new Date().toISOString();
 
-    this.driver.run(
-      `UPDATE "_mcp_users"
-       SET "description" = ?, "role" = ?, "permissions_json" = ?, "enabled" = ?, "expires_at" = ?, "updated_at" = ?
-       WHERE "id" = ?`,
-      nextDescription,
-      nextRole,
-      JSON.stringify(nextPermissions),
-      nextEnabled ? 1 : 0,
-      nextExpiresAt,
-      now,
-      current.id,
-    );
+    if (updates.password !== undefined) {
+      const nextPasswordHash =
+        updates.password === null ? null : hashUserPassword(updates.password);
+      this.driver.run(
+        `UPDATE "_mcp_users"
+         SET "description" = ?, "role" = ?, "permissions_json" = ?, "enabled" = ?, "expires_at" = ?, "password_hash" = ?, "updated_at" = ?
+         WHERE "id" = ?`,
+        nextDescription,
+        nextRole,
+        JSON.stringify(nextPermissions),
+        nextEnabled ? 1 : 0,
+        nextExpiresAt,
+        nextPasswordHash,
+        now,
+        current.id,
+      );
+    } else {
+      this.driver.run(
+        `UPDATE "_mcp_users"
+         SET "description" = ?, "role" = ?, "permissions_json" = ?, "enabled" = ?, "expires_at" = ?, "updated_at" = ?
+         WHERE "id" = ?`,
+        nextDescription,
+        nextRole,
+        JSON.stringify(nextPermissions),
+        nextEnabled ? 1 : 0,
+        nextExpiresAt,
+        now,
+        current.id,
+      );
+    }
 
     return this.getUserByNameOrId(current.id)!;
   }
@@ -263,14 +321,7 @@ export class AuthStore {
     };
   }
 
-  authenticateToken(rawToken: string): AuthPrincipal | null {
-    const trimmed = rawToken.trim();
-    if (!trimmed) return null;
-    const tokenHash = hashUserToken(trimmed);
-    const raw = this.driver.get<RawUserRow>(
-      `SELECT * FROM "_mcp_users" WHERE "token_hash" = ? LIMIT 1`,
-      tokenHash,
-    );
+  private rowToActivePrincipal(raw: RawUserRow | undefined, touchLastUsed: boolean): AuthPrincipal | null {
     if (!raw || raw.enabled !== 1) {
       return null;
     }
@@ -283,15 +334,17 @@ export class AuthStore {
     }
 
     const user = this.parseRow(raw);
-    const now = new Date().toISOString();
-    try {
-      this.driver.run(
-        `UPDATE "_mcp_users" SET "last_used_at" = ? WHERE "id" = ?`,
-        now,
-        user.id,
-      );
-    } catch {
-      // Non-fatal metadata timestamp update
+    if (touchLastUsed) {
+      const now = new Date().toISOString();
+      try {
+        this.driver.run(
+          `UPDATE "_mcp_users" SET "last_used_at" = ? WHERE "id" = ?`,
+          now,
+          user.id,
+        );
+      } catch {
+        // Non-fatal metadata timestamp update
+      }
     }
 
     return {
@@ -301,5 +354,40 @@ export class AuthStore {
       isRootAdmin: false,
       permissions: user.permissions,
     };
+  }
+
+  getPrincipalById(userId: string): AuthPrincipal | null {
+    const raw = this.driver.get<RawUserRow>(
+      `SELECT * FROM "_mcp_users" WHERE "id" = ? LIMIT 1`,
+      userId,
+    );
+    return this.rowToActivePrincipal(raw, false);
+  }
+
+  authenticatePassword(username: string, password: string): AuthPrincipal | null {
+    const trimmed = username.trim();
+    if (!trimmed || !password) return null;
+    const raw = this.driver.get<RawUserRow>(
+      `SELECT * FROM "_mcp_users" WHERE "name" = ? LIMIT 1`,
+      trimmed,
+    );
+    if (!raw?.password_hash) {
+      return null;
+    }
+    if (!verifyUserPassword(password, raw.password_hash)) {
+      return null;
+    }
+    return this.rowToActivePrincipal(raw, true);
+  }
+
+  authenticateToken(rawToken: string): AuthPrincipal | null {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return null;
+    const tokenHash = hashUserToken(trimmed);
+    const raw = this.driver.get<RawUserRow>(
+      `SELECT * FROM "_mcp_users" WHERE "token_hash" = ? LIMIT 1`,
+      tokenHash,
+    );
+    return this.rowToActivePrincipal(raw, true);
   }
 }

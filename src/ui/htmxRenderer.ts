@@ -1,6 +1,7 @@
 import { isVirtualField } from '../airtable/fieldEngine.js';
 import type { AirtableEngine } from '../airtable/airtableEngine.js';
 import type { AirtableFieldDefinition, AirtableTable } from '../airtable/types.js';
+import type { AuthPrincipal } from '../auth/authTypes.js';
 import type { UiFormFieldConfig, UiPageRecord } from './uiTypes.js';
 
 export function escapeHtml(raw: unknown): string {
@@ -527,7 +528,92 @@ ${opts.body}
 </html>`;
 }
 
-export function renderIndexPage(pages: UiPageRecord[], basePath: string): string {
+function renderSessionBar(opts: {
+  principal?: AuthPrincipal | null;
+  basePath: string;
+  logoutCsrfToken?: string;
+  nextPath?: string;
+}): string {
+  if (opts.principal) {
+    return `
+      <span class="badge badge-ok">${escapeHtml(opts.principal.name)} · ${escapeHtml(opts.principal.role)}</span>
+      ${
+        opts.logoutCsrfToken
+          ? `<form method="post" action="${escapeAttr(`${opts.basePath}/_logout`)}" style="display:inline;margin:0;"><input type="hidden" name="_csrf" value="${escapeAttr(opts.logoutCsrfToken)}" /><button type="submit" class="btn btn-sm">Cerrar sesión</button></form>`
+          : ''
+      }
+    `;
+  }
+  const loginHref = opts.nextPath
+    ? `${opts.basePath}/_login?next=${encodeURIComponent(opts.nextPath)}`
+    : `${opts.basePath}/_login`;
+  return `<a class="btn btn-sm" href="${escapeAttr(loginHref)}">Iniciar sesión</a>`;
+}
+
+export function renderLoginPage(opts: {
+  basePath: string;
+  csrfToken: string;
+  nextPath: string;
+  errorMessage?: string;
+}): string {
+  const { basePath, csrfToken, nextPath, errorMessage } = opts;
+  const loginAction = `${basePath}/_login`;
+  const body = `
+    <main class="shell shell-narrow">
+      <div class="topbar">
+        <div>
+          <h1>Iniciar sesión</h1>
+          <p class="subtitle">Accede con tu usuario y contraseña o con un token emitido por MCP.</p>
+        </div>
+        <a class="btn btn-sm" href="${escapeAttr(basePath)}">← Volver</a>
+      </div>
+
+      ${errorMessage ? `<div class="alert alert-err" style="margin-bottom:16px;" role="alert">${escapeHtml(errorMessage)}</div>` : ''}
+
+      <div class="card" style="margin-bottom:16px;">
+        <h2 style="margin:0 0 12px;font-size:1.1rem;">Opción 1 · Usuario y contraseña</h2>
+        <form method="post" action="${escapeAttr(loginAction)}">
+          <input type="hidden" name="_csrf" value="${escapeAttr(csrfToken)}" />
+          <input type="hidden" name="next" value="${escapeAttr(nextPath)}" />
+          <div class="field-group">
+            <label for="login_username">Usuario</label>
+            <input id="login_username" type="text" name="username" autocomplete="username" required placeholder="Ej. ana" />
+          </div>
+          <div class="field-group">
+            <label for="login_password">Contraseña</label>
+            <input id="login_password" type="password" name="password" autocomplete="current-password" required style="width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--border);background:var(--input-bg);color:var(--text);font:inherit;" />
+          </div>
+          <button type="submit" class="btn btn-primary">Entrar con contraseña</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2 style="margin:0 0 12px;font-size:1.1rem;">Opción 2 · Token de acceso (<code>mcp_u_...</code>)</h2>
+        <form method="post" action="${escapeAttr(loginAction)}">
+          <input type="hidden" name="_csrf" value="${escapeAttr(csrfToken)}" />
+          <input type="hidden" name="next" value="${escapeAttr(nextPath)}" />
+          <div class="field-group">
+            <label for="login_token">Bearer Token</label>
+            <input id="login_token" type="password" name="token" autocomplete="off" required placeholder="mcp_u_... o token raíz" style="width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--border);background:var(--input-bg);color:var(--text);font:inherit;" />
+          </div>
+          <button type="submit" class="btn">Entrar con token</button>
+        </form>
+      </div>
+    </main>`;
+
+  return wrapDocument({
+    title: 'Iniciar sesión — Vistas HTMX',
+    accent: '#f38020',
+    mode: 'dark',
+    body,
+  });
+}
+
+export function renderIndexPage(
+  pages: UiPageRecord[],
+  basePath: string,
+  sessionOpts?: { principal?: AuthPrincipal | null; logoutCsrfToken?: string },
+): string {
   const items = pages
     .map(
       (page) => `
@@ -554,11 +640,14 @@ export function renderIndexPage(pages: UiPageRecord[], basePath: string): string
             <h1>Vistas y Formularios HTMX</h1>
             <p class="subtitle">Interfaces generadas y gobernadas desde MCP sobre SQLite / Airtable Headless.</p>
           </div>
-          <span class="badge badge-soft">${pages.length} activas</span>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span class="badge badge-soft">${pages.length} activas</span>
+            ${renderSessionBar({ principal: sessionOpts?.principal, basePath, logoutCsrfToken: sessionOpts?.logoutCsrfToken, nextPath: basePath })}
+          </div>
         </div>
         ${
           pages.length === 0
-            ? '<div class="card"><p class="subtitle">Aún no hay vistas ni formularios públicos habilitados. Pide a tu agente usar <code>ui_create_form</code> o <code>ui_create_page</code>.</p></div>'
+            ? '<div class="card"><p class="subtitle">Aún no hay vistas ni formularios públicos habilitados. Pide a tu agente usar <code>ui_create_form</code> o <code>ui_create_page</code>, o inicia sesión para ver vistas privadas.</p></div>'
             : `<div class="list-grid">${items}</div>`
         }
       </main>`,
@@ -582,8 +671,10 @@ export function renderFormPage(opts: {
   airtable: AirtableEngine;
   csrfToken: string;
   basePath: string;
+  principal?: AuthPrincipal | null;
+  logoutCsrfToken?: string;
 }): string {
-  const { page, table, airtable, csrfToken, basePath } = opts;
+  const { page, table, airtable, csrfToken, basePath, principal, logoutCsrfToken } = opts;
   const pageUrl = `${basePath}/${page.slug}`;
   const fieldByName = new Map(table.fields.map((f) => [f.name, f]));
   const formConfigs = page.fields ?? [];
@@ -616,7 +707,10 @@ export function renderFormPage(opts: {
           <h1>${escapeHtml(page.title)}</h1>
           ${page.description ? `<p class="subtitle">${escapeHtml(page.description)}</p>` : ''}
         </div>
-        <span class="badge badge-soft">${escapeHtml(page.baseId)}.${escapeHtml(page.tableSlug)}</span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span class="badge badge-soft">${escapeHtml(page.baseId)}.${escapeHtml(page.tableSlug)}</span>
+          ${renderSessionBar({ principal, basePath, logoutCsrfToken, nextPath: pageUrl })}
+        </div>
       </div>
       <div class="card">
         <form
@@ -905,8 +999,10 @@ export function renderViewPage(opts: {
   searchQuery: string;
   csrfToken: string;
   basePath: string;
+  principal?: AuthPrincipal | null;
+  logoutCsrfToken?: string;
 }): string {
-  const { page, table, airtable, rows, total, limit, offset, searchQuery, csrfToken, basePath } = opts;
+  const { page, table, airtable, rows, total, limit, offset, searchQuery, csrfToken, basePath, principal, logoutCsrfToken } = opts;
   const pageUrl = `${basePath}/${page.slug}`;
   const fragment = renderViewFragment({
     page,
@@ -932,6 +1028,7 @@ export function renderViewPage(opts: {
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           ${page.liveSse ? '<span class="live-pill">● En vivo SSE</span>' : ''}
           <span class="badge badge-soft">${escapeHtml(page.baseId)}.${escapeHtml(page.tableSlug)}</span>
+          ${renderSessionBar({ principal, basePath, logoutCsrfToken, nextPath: pageUrl })}
         </div>
       </div>
 

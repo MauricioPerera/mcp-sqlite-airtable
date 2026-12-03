@@ -61,6 +61,7 @@ export interface UserRecord {
   createdAt: string;
   updatedAt: string;
   lastUsedAt?: string;
+  hasPassword?: boolean;
 }
 
 export interface AuthPrincipal {

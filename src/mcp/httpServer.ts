@@ -354,7 +354,10 @@ export async function startHttpServer(
           store: options.store,
           airtable,
           hub: options.hub,
+          authStore,
           principal,
+          verifyRootToken: (token) =>
+            Boolean(options.apiToken && constantTimeTokenMatch(token, options.apiToken)),
         }),
       ).catch((err) => {
         options.onError?.(err instanceof Error ? err : new Error(String(err)));

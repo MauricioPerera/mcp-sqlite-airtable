@@ -91,6 +91,7 @@ export function attachAuthTools(
           .optional(),
         expiresAt: z.string().optional(),
         enabled: z.boolean().optional().default(true),
+        password: z.string().min(8).max(128).optional(),
       }),
       outputSchema: z.object({
         user: z.record(z.string(), z.unknown()),
@@ -108,6 +109,7 @@ export function attachAuthTools(
         permissions: input.permissions,
         expiresAt: input.expiresAt,
         enabled: input.enabled,
+        password: input.password,
         createdBy: p.name,
       });
       return jsonResult({
@@ -160,6 +162,7 @@ export function attachAuthTools(
           .optional(),
         enabled: z.boolean().optional(),
         expiresAt: z.string().nullable().optional(),
+        password: z.string().min(8).max(128).nullable().optional(),
       }),
       outputSchema: z.object({
         user: z.record(z.string(), z.unknown()),

@@ -4,7 +4,12 @@ import type { FilterCondition, OrderBy } from '../types.js';
 import type { AirtableEngine } from '../airtable/airtableEngine.js';
 import type { SqliteStoreCore } from '../db/sqliteStoreCore.js';
 import type { EventHub } from '../events/eventHub.js';
-import type { AuthPrincipal } from '../auth/authTypes.js';
+import type { AuthStore } from '../auth/authStore.js';
+import {
+  UserRoleSchema,
+  type AuthPrincipal,
+  type UserRole,
+} from '../auth/authTypes.js';
 import type { UiStore } from './uiStore.js';
 
 export const UI_PAGE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -65,6 +70,8 @@ export const CreateUiFormInputSchema = z.object({
   fields: z.array(UiFormFieldInputSchema).min(1),
   hiddenDefaults: z.record(z.string(), z.unknown()).optional().default({}),
   accessMode: z.enum(['public_submit', 'authenticated']).default('public_submit'),
+  allowedUsers: z.array(z.string().trim().min(1)).optional().default([]),
+  allowedRoles: z.array(UserRoleSchema).optional().default([]),
   honeypot: z.boolean().optional().default(true),
   submitLabel: z.string().trim().min(1).max(60).optional().default('Enviar'),
   successMessage: z
@@ -109,6 +116,8 @@ export const CreateUiPageInputSchema = z
     forcedFilters: z.array(FilterConditionSchema).optional().default([]),
     sorts: z.array(OrderBySchema).optional().default([]),
     accessMode: z.enum(['public_read', 'authenticated']).default('public_read'),
+    allowedUsers: z.array(z.string().trim().min(1)).optional().default([]),
+    allowedRoles: z.array(UserRoleSchema).optional().default([]),
     allowCreate: z.boolean().optional().default(false),
     allowUpdate: z.boolean().optional().default(false),
     allowDelete: z.boolean().optional().default(false),
@@ -140,6 +149,8 @@ export const UpdateUiPageInputSchema = z.object({
   forcedFilters: z.array(FilterConditionSchema).optional(),
   sorts: z.array(OrderBySchema).optional(),
   accessMode: UiAccessModeSchema.optional(),
+  allowedUsers: z.array(z.string().trim().min(1)).optional(),
+  allowedRoles: z.array(UserRoleSchema).optional(),
   allowCreate: z.boolean().optional(),
   allowUpdate: z.boolean().optional(),
   allowDelete: z.boolean().optional(),
@@ -171,6 +182,8 @@ export interface UiPageRecord {
   tableSlug: string;
   viewId?: string;
   accessMode: UiAccessMode;
+  allowedUsers: string[];
+  allowedRoles: UserRole[];
   enabled: boolean;
   fields?: UiFormFieldConfig[];
   hiddenDefaults?: Record<string, unknown>;
@@ -197,5 +210,7 @@ export interface UiRouterDeps {
   store: SqliteStoreCore;
   airtable: AirtableEngine;
   hub: EventHub;
+  authStore: AuthStore;
   principal: AuthPrincipal | null;
+  verifyRootToken?: (token: string) => Promise<boolean> | boolean;
 }
