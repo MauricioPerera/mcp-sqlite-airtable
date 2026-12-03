@@ -190,7 +190,7 @@ async function main(): Promise<void> {
     process.once('SIGINT', () => void shutdown());
     process.once('SIGTERM', () => void shutdown());
     console.error(
-      `[mcp-sqlite-events] Stdio transport ready (MCP 2026-07-28, db=${config.dbPath})`,
+      `[agentbase] Stdio transport ready (MCP 2026-07-28, db=${config.dbPath})`,
     );
     return;
   }
@@ -210,7 +210,7 @@ async function main(): Promise<void> {
   });
 
   console.error(
-    `[mcp-sqlite-events] HTTP server listening on ${httpHandle.mcpUrl} (health: ${httpHandle.url}/health, db=${config.dbPath})`,
+    `[agentbase] HTTP server listening on ${httpHandle.mcpUrl} (health: ${httpHandle.url}/health, db=${config.dbPath})`,
   );
 
   const shutdown = async () => {
@@ -230,7 +230,7 @@ const isMainModule =
 
 if (isMainModule) {
   main().catch((err) => {
-    console.error('[mcp-sqlite-events] Fatal error:', err instanceof Error ? err.message : err);
+    console.error('[agentbase] Fatal error:', err instanceof Error ? err.message : err);
     process.exit(1);
   });
 }

@@ -1,7 +1,7 @@
 {
-  "name": "mcp-sqlite-events-server",
+  "name": "agentbase",
   "version": "1.0.0",
-  "description": "MCP 2026-07-28 SQLite CRUD & Filtered Event-Subscription Server",
+  "description": "AgentBase — Agent-first headless relational database, HTMX UI, RBAC & real-time push events over SQLite (MCP 2026-07-28)",
   "license": "MIT",
   "homepage": "https://mauricioperera.github.io/mcp-sqlite-airtable/",
   "repository": {
@@ -24,6 +24,8 @@
   },
   "main": "dist/index.js",
   "bin": {
+    "agentbase": "dist/index.js",
+    "agentbase-log-client": "dist/client/cli.js",
     "mcp-sqlite-events-server": "dist/index.js",
     "mcp-sqlite-log-client": "dist/client/cli.js"
   },

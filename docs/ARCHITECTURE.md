@@ -1,6 +1,6 @@
-# Arquitectura y Especificación Formal
+# AgentBase — Arquitectura y Especificación Formal
 
-**Proyecto:** `mcp-sqlite-events-server` (`mcp-sqlite-airtable`)  
+**Producto / Paquete:** **AgentBase** (`agentbase` · repositorio `mcp-sqlite-airtable`)  
 **Protocolo base:** Model Context Protocol (**MCP `2026-07-28`**) + Extensión **SEP-3415 (`io.modelcontextprotocol/events`)** + *fallback* `stateless` `2025`  
 **Superficies expuestas:** **64 herramientas MCP**, **16 recursos/templates**, **API REST OpenAPI 3.1 (`/api/v1/*`)**, **Vistas/Formularios HTMX (`/app/*`)** y **SSE en tiempo real**  
 **Runtimes:** **Node.js `>= 24.0.0`** (`node:sqlite` WAL en local o VPS Linux) y **Cloudflare Workers + Durable Objects SQLite (`agents` SDK)**

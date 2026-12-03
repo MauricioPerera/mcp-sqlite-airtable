@@ -27,7 +27,7 @@ export function renderSetupHtml(options: RenderSetupHtmlOptions): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Configuración Segura — MCP SQLite Airtable en Cloudflare</title>
+  <title>Configuración Segura — AgentBase en Cloudflare</title>
   <style>
     :root {
       color-scheme: dark;
@@ -306,7 +306,7 @@ export function renderSetupHtml(options: RenderSetupHtmlOptions): string {
     <div class="header">
       <div>
         <div class="brand">
-          <h1>Configurar Token MCP para Cloudflare</h1>
+          <h1>AgentBase · Configurar Token MCP en Cloudflare</h1>
           <span class="badge">Solo localhost · 127.0.0.1</span>
         </div>
         <p class="subtitle">
