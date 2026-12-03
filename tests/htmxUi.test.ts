@@ -85,10 +85,33 @@ function createSqliteBackedDoStorage(db: DatabaseSync): DurableObjectStorageLike
   };
 }
 
-function extractCsrfFromHtml(html: string): string {
-  const m = /name="_csrf"\s+value="([^"]+)"/i.exec(html);
-  if (!m) {
+function extractCsrfFromHtml(html: string, scopeAction?: string): string {
+  if (scopeAction) {
+    const escapedScope = scopeAction.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const formMatch = new RegExp(
+      `action="${escapedScope}"[\\s\\S]*?name="_csrf"\\s+value="([^"]+)"`,
+      'i',
+    ).exec(html);
+    if (formMatch) return formMatch[1];
+  }
+  const hxValsMatch = /hx-vals="[^"]*?(?:&quot;|")_csrf(?:&quot;|")\s*:\s*(?:&quot;|")([^"&]+)(?:&quot;|")/i.exec(
+    html,
+  );
+  if (hxValsMatch) {
+    return hxValsMatch[1];
+  }
+  const matches = [...html.matchAll(/name="_csrf"\s+value="([^"]+)"/gi)];
+  if (matches.length === 0) {
     throw new Error('No se encontró _csrf en el HTML');
+  }
+  return matches[matches.length - 1][1];
+}
+
+function extractSessionCookie(res: Response): string {
+  const raw = res.headers.get('set-cookie') ?? '';
+  const m = /(mcp_ui_session=[^;]+)/.exec(raw);
+  if (!m) {
+    throw new Error(`No se encontró cookie mcp_ui_session en "${raw}"`);
   }
   return m[1];
 }
@@ -407,7 +430,7 @@ describe('Vistas y Formularios HTMX gobernados por MCP (ui_* + /app/*)', () => {
     const crmHtml = await crmAuth.text();
     expect(crmHtml).toContain('Secreto Draft');
     expect(crmHtml).toContain('hx-patch=');
-    const crmCsrf = extractCsrfFromHtml(crmHtml);
+    const crmCsrf = extractCsrfFromHtml(crmHtml, '/app/crm-interno/records');
 
     const patchRes = await fetch(`${srv.url}/app/crm-interno/records/${graceRow.id}`, {
       method: 'PATCH',
@@ -584,5 +607,296 @@ describe('Vistas y Formularios HTMX gobernados por MCP (ui_* + /app/*)', () => {
     expect(html).toContain('/w/blog/app/blog-feed/fragment');
     expect(html).toContain('/w/blog/app/blog-feed/events');
     expect(html).not.toContain('/evil/app');
+
+    // Vista privada en Worker (/w/blog/app/privado): cookie con Path=/w/blog/app y Secure
+    await mcpCall(
+      'tools/call',
+      {
+        name: 'ui_create_page',
+        arguments: {
+          type: 'table',
+          slug: 'privado',
+          title: 'Panel Editorial Privado',
+          baseId: 'default',
+          table: 'posts',
+          accessMode: 'authenticated',
+        },
+      },
+      4,
+    );
+
+    const wLoginGet = await worker.fetch(
+      new Request('https://worker.example.com/w/blog/app/_login?next=%2Fw%2Fblog%2Fapp%2Fprivado'),
+      env,
+    );
+    expect(wLoginGet.status).toBe(200);
+    const wCsrf = extractCsrfFromHtml(await wLoginGet.text());
+
+    const wLoginPost = await worker.fetch(
+      new Request('https://worker.example.com/w/blog/app/_login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          _csrf: wCsrf,
+          next: '/w/blog/app/privado',
+          token: env.MCP_API_TOKEN!,
+        }).toString(),
+      }),
+      env,
+    );
+    expect(wLoginPost.status).toBe(303);
+    const wSetCookie = wLoginPost.headers.get('set-cookie') ?? '';
+    expect(wSetCookie).toContain('Path=/w/blog/app');
+    expect(wSetCookie).toContain('Secure');
+    expect(wSetCookie).toContain('HttpOnly');
+    const wCookie = extractSessionCookie(wLoginPost);
+
+    const wPrivRes = await worker.fetch(
+      new Request('https://worker.example.com/w/blog/app/privado', {
+        headers: { Cookie: wCookie },
+      }),
+      env,
+    );
+    expect(wPrivRes.status).toBe(200);
+    expect(await wPrivRes.text()).toContain('Panel Editorial Privado');
+  });
+
+  it('Fase 2 Web Login + Password PBKDF2 + Cookie HttpOnly + allowedUsers/allowedRoles y revocación inmediata', async () => {
+    const rootToken = 'htmx_phase2_root_secret_987654';
+    const hub = new EventHub();
+    const store = new SqliteStore(':memory:', (ev) => hub.publishDbEvent(ev, store.listSubscriptions()));
+    const airtable = new AirtableEngine(store, hub);
+    const authStore = new AuthStore(store.getDriver());
+    const uiStore = new UiStore(store.getDriver());
+    const srv = await startHttpServer({
+      store,
+      hub,
+      airtable,
+      authStore,
+      uiStore,
+      port: 0,
+      apiToken: rootToken,
+    });
+    cleanups.push(async () => {
+      await srv.close();
+      airtable.dispose();
+      store.close();
+    });
+
+    const adminClient = new Client({ name: 'htmx-p2-admin', version: '1.0.0' });
+    await adminClient.connect(
+      new StreamableHTTPClientTransport(new URL(srv.mcpUrl), {
+        requestInit: { headers: { Authorization: `Bearer ${rootToken}` } },
+      }),
+    );
+    cleanups.push(() => adminClient.close());
+
+    await adminClient.callTool({
+      name: 'at_create_base',
+      arguments: { id: 'p2_crm', name: 'Phase 2 CRM' },
+    });
+    await adminClient.callTool({
+      name: 'at_create_table',
+      arguments: {
+        baseId: 'p2_crm',
+        slug: 'leads',
+        name: 'Leads',
+        fields: [
+          { name: 'name', type: 'text', required: true },
+          { name: 'stage', type: 'single_select', options: { choices: ['nuevo', 'ganado'] } },
+        ],
+      },
+    });
+    const recRes = await adminClient.callTool({
+      name: 'at_create_record',
+      arguments: {
+        baseId: 'p2_crm',
+        table: 'leads',
+        data: { name: 'Cliente VIP', stage: 'nuevo' },
+      },
+    });
+    const leadId = (recRes.structuredContent as { row: { id: number } }).row.id;
+
+    // Dos usuarios con permiso sobre la MISMA tabla, uno editor (ana) y otro lector (bruno)
+    await adminClient.callTool({
+      name: 'auth_create_user',
+      arguments: {
+        name: 'ana',
+        role: 'read_write',
+        password: 'AnaSuperPassword!2026',
+        permissions: { allowedTables: ['p2_crm.leads'] },
+      },
+    });
+    const brunoCreated = await adminClient.callTool({
+      name: 'auth_create_user',
+      arguments: {
+        name: 'bruno',
+        role: 'read_write',
+        password: 'BrunoSuperPassword!2026',
+        permissions: { allowedTables: ['p2_crm.leads'] },
+      },
+    });
+    const brunoToken = (brunoCreated.structuredContent as { token: string }).token;
+
+    // Página privada solo para "ana" (por allowedUsers), aunque bruno también tiene permiso sobre la tabla
+    await adminClient.callTool({
+      name: 'ui_create_page',
+      arguments: {
+        type: 'kanban',
+        slug: 'solo-ana',
+        title: 'Tablero Exclusivo Ana',
+        baseId: 'p2_crm',
+        table: 'leads',
+        groupBy: 'stage',
+        accessMode: 'authenticated',
+        allowedUsers: ['ana'],
+        allowUpdate: true,
+      },
+    });
+
+    // 1. Navegador anónimo (Accept: text/html) recibe 302 hacia _login?next=...
+    const browserAnon = await fetch(`${srv.url}/app/solo-ana`, {
+      headers: { Accept: 'text/html' },
+      redirect: 'manual',
+    });
+    expect(browserAnon.status).toBe(302);
+    expect(browserAnon.headers.get('location')).toBe('/app/_login?next=%2Fapp%2Fsolo-ana');
+
+    // Cliente programático sin Accept: text/html recibe 401
+    const apiAnon = await fetch(`${srv.url}/app/solo-ana`);
+    expect(apiAnon.status).toBe(401);
+
+    // 2. Obtener /app/_login con bloqueo anti-open-redirect
+    const loginGet = await fetch(`${srv.url}/app/_login?next=https://evil.example.com`);
+    expect(loginGet.status).toBe(200);
+    const loginHtml = await loginGet.text();
+    expect(loginHtml).toContain('value="/app"');
+    const loginCsrf = extractCsrfFromHtml(loginHtml);
+
+    // Contraseña incorrecta => 401
+    const badLogin = await fetch(`${srv.url}/app/_login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        _csrf: loginCsrf,
+        next: '/app/solo-ana',
+        username: 'ana',
+        password: 'wrong-password',
+      }).toString(),
+    });
+    expect(badLogin.status).toBe(401);
+
+    // 3. Login válido de bruno (por token mcp_u_...) => cookie HttpOnly, pero /app oculta solo-ana y GET /app/solo-ana devuelve 403
+    const brunoLogin = await fetch(`${srv.url}/app/_login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        _csrf: loginCsrf,
+        next: '/app',
+        token: brunoToken,
+      }).toString(),
+      redirect: 'manual',
+    });
+    expect(brunoLogin.status).toBe(303);
+    const brunoCookie = extractSessionCookie(brunoLogin);
+
+    const brunoIndex = await fetch(`${srv.url}/app`, { headers: { Cookie: brunoCookie } });
+    expect(brunoIndex.status).toBe(200);
+    expect(await brunoIndex.text()).not.toContain('/app/solo-ana');
+
+    const brunoDenied = await fetch(`${srv.url}/app/solo-ana`, {
+      headers: { Cookie: brunoCookie },
+    });
+    expect(brunoDenied.status).toBe(403);
+
+    // 4. Login válido de ana (por usuario y contraseña) => 200 y PATCH en Kanban usando solo Cookie + CSRF
+    const anaLogin = await fetch(`${srv.url}/app/_login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        _csrf: loginCsrf,
+        next: '/app/solo-ana',
+        username: 'ana',
+        password: 'AnaSuperPassword!2026',
+      }).toString(),
+      redirect: 'manual',
+    });
+    expect(anaLogin.status).toBe(303);
+    expect(anaLogin.headers.get('location')).toBe('/app/solo-ana');
+    const anaSetCookie = anaLogin.headers.get('set-cookie') ?? '';
+    expect(anaSetCookie).toContain('HttpOnly');
+    expect(anaSetCookie).toContain('SameSite=Lax');
+    expect(anaSetCookie).toContain('Path=/app');
+    const anaCookie = extractSessionCookie(anaLogin);
+
+    // Cookie web NO debe autenticar /mcp ni /api/v1 (Bearer-only)
+    const mcpWithCookie = await fetch(srv.mcpUrl, {
+      method: 'POST',
+      headers: { Cookie: anaCookie, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(mcpWithCookie.status).toBe(401);
+
+    const anaPage = await fetch(`${srv.url}/app/solo-ana`, {
+      headers: { Cookie: anaCookie },
+    });
+    expect(anaPage.status).toBe(200);
+    const anaHtml = await anaPage.text();
+    expect(anaHtml).toContain('Cliente VIP');
+    expect(anaHtml).toContain('Cerrar sesión');
+    const pageCsrf = extractCsrfFromHtml(anaHtml, '/app/solo-ana/records');
+
+    // Extraer _csrf de _logout
+    const logoutFormMatch = /action="\/app\/_logout"[\s\S]*?name="_csrf"\s+value="([^"]+)"/i.exec(anaHtml);
+    expect(logoutFormMatch).not.toBeNull();
+    const logoutCsrf = logoutFormMatch![1];
+
+    // PATCH en Kanban solo con Cookie + CSRF
+    const anaPatch = await fetch(`${srv.url}/app/solo-ana/records/${leadId}`, {
+      method: 'PATCH',
+      headers: {
+        Cookie: anaCookie,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ _csrf: pageCsrf, stage: 'ganado' }).toString(),
+    });
+    expect(anaPatch.status).toBe(200);
+
+    // 5. Logout expira e invalida la sesión al instante
+    const anaLogout = await fetch(`${srv.url}/app/_logout`, {
+      method: 'POST',
+      headers: {
+        Cookie: anaCookie,
+        'content-type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ _csrf: logoutCsrf }).toString(),
+      redirect: 'manual',
+    });
+    expect(anaLogout.status).toBe(303);
+    expect(anaLogout.headers.get('set-cookie')).toContain('Max-Age=0');
+
+    const afterLogout = await fetch(`${srv.url}/app/solo-ana`, {
+      headers: { Cookie: anaCookie },
+    });
+    expect(afterLogout.status).toBe(401);
+
+    // 6. Verificar revocación en vivo: si se deshabilita o elimina al usuario, su cookie activa deja de valer al instante
+    const anaRelogin = await fetch(`${srv.url}/app/_login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        _csrf: loginCsrf,
+        next: '/app/solo-ana',
+        username: 'ana',
+        password: 'AnaSuperPassword!2026',
+      }).toString(),
+      redirect: 'manual',
+    });
+    const anaCookie2 = extractSessionCookie(anaRelogin);
+    await adminClient.callTool({ name: 'auth_delete_user', arguments: { user: 'ana' } });
+    const afterDelete = await fetch(`${srv.url}/app/solo-ana`, {
+      headers: { Cookie: anaCookie2 },
+    });
+    expect(afterDelete.status).toBe(401);
   });
 });

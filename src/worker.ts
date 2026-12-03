@@ -331,7 +331,11 @@ export class AirtableMcpAgent extends Agent<Env> {
         store,
         airtable,
         hub,
+        authStore,
         principal: auth.principal,
+        verifyRootToken: (token) =>
+          Boolean(this.env.MCP_API_TOKEN) &&
+          verifyBearerToken(`Bearer ${token}`, this.env.MCP_API_TOKEN!),
       });
       return withCorsHeaders(response, corsHeaders);
     }

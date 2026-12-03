@@ -1,13 +1,20 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isVirtualField } from '../airtable/fieldEngine.js';
 import type { AirtableFieldDefinition, AirtableTable } from '../airtable/types.js';
-import { canPerform, canReadPhysicalTable } from '../auth/authTypes.js';
+import {
+  canPerform,
+  canReadPhysicalTable,
+  ROOT_ADMIN_PRINCIPAL,
+  type AuthPrincipal,
+  type PermissionAction,
+} from '../auth/authTypes.js';
 import { matchesAllFilters } from '../events/filterEngine.js';
 import type { EventOccurrence, FilterCondition } from '../types.js';
 import {
   renderFormFeedback,
   renderFormPage,
   renderIndexPage,
+  renderLoginPage,
   renderViewFragment,
   renderViewPage,
 } from './htmxRenderer.js';
@@ -16,6 +23,8 @@ import type { UiPageRecord, UiRouterDeps } from './uiTypes.js';
 const MAX_UI_BODY_BYTES = 256 * 1024;
 const BASE_PATH_HEADER_RE = /^(?:\/w\/[A-Za-z0-9_-]{1,64})?\/app$/;
 const CSRF_BUCKET_MS = 3_600_000;
+const SESSION_COOKIE_NAME = 'mcp_ui_session';
+const SESSION_TTL_SECONDS = 86_400;
 
 const SECURITY_HEADERS: Record<string, string> = {
   'content-security-policy':
@@ -89,6 +98,115 @@ function resolveUiBasePath(request: Request): string {
     return header;
   }
   return '/app';
+}
+
+function parseCookies(request: Request): Map<string, string> {
+  const map = new Map<string, string>();
+  const raw = request.headers.get('cookie');
+  if (!raw) return map;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    try {
+      map.set(key, decodeURIComponent(val));
+    } catch {
+      map.set(key, val);
+    }
+  }
+  return map;
+}
+
+function isSecureRequest(request: Request, url: URL): boolean {
+  if (url.protocol === 'https:') return true;
+  const proto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+  return proto === 'https';
+}
+
+function buildSessionCookie(
+  rawToken: string,
+  opts: { maxAge: number; basePath: string; secure: boolean },
+): string {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    `Path=${opts.basePath}`,
+    `Max-Age=${opts.maxAge}`,
+  ];
+  if (opts.secure) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
+}
+
+function sanitizeNextPath(rawNext: string | null | undefined, basePath: string): string {
+  if (!rawNext) return basePath;
+  const trimmed = rawNext.trim();
+  if (!trimmed || /[\r\n]/.test(trimmed) || trimmed.startsWith('//')) {
+    return basePath;
+  }
+  if (trimmed === basePath || trimmed.startsWith(`${basePath}/`)) {
+    return trimmed;
+  }
+  return basePath;
+}
+
+export function canAccessUiPage(
+  principal: AuthPrincipal,
+  page: UiPageRecord,
+  action: PermissionAction,
+): boolean {
+  if (principal.isRootAdmin) {
+    return true;
+  }
+  if (!canPerform(principal, action, { baseId: page.baseId, table: page.tableSlug })) {
+    return false;
+  }
+  if (page.allowedUsers.length > 0) {
+    const allowedLower = page.allowedUsers.map((u) => u.trim().toLowerCase());
+    const nameMatch = allowedLower.includes(principal.name.toLowerCase());
+    const idMatch = allowedLower.includes(principal.id.toLowerCase());
+    if (!nameMatch && !idMatch) {
+      return false;
+    }
+  }
+  if (page.allowedRoles.length > 0 && !page.allowedRoles.includes(principal.role)) {
+    return false;
+  }
+  return true;
+}
+
+function resolveEffectiveUiPrincipal(
+  request: Request,
+  deps: UiRouterDeps,
+): { principal: AuthPrincipal | null; sessionToken?: string } {
+  if (deps.principal) {
+    return { principal: deps.principal };
+  }
+  const cookies = parseCookies(request);
+  const rawSession = cookies.get(SESSION_COOKIE_NAME);
+  if (!rawSession) {
+    return { principal: null };
+  }
+  const session = deps.uiStore.resolveSession(rawSession);
+  if (!session) {
+    return { principal: null };
+  }
+  if (session.principalType === 'root') {
+    return { principal: ROOT_ADMIN_PRINCIPAL, sessionToken: rawSession };
+  }
+  if (!session.userId) {
+    deps.uiStore.deleteSession(rawSession);
+    return { principal: null };
+  }
+  const activeUser = deps.authStore.getPrincipalById(session.userId);
+  if (!activeUser) {
+    deps.uiStore.deleteSession(rawSession);
+    return { principal: null };
+  }
+  return { principal: activeUser, sessionToken: rawSession };
 }
 
 async function parseRequestFields(request: Request): Promise<Record<string, unknown>> {
@@ -267,6 +385,7 @@ function loadPageRecords(
 function handleUiSseStream(
   request: Request,
   deps: UiRouterDeps,
+  effectivePrincipal: AuthPrincipal | null,
   page: UiPageRecord,
   table: AirtableTable,
   forcedFilters: FilterCondition[],
@@ -296,7 +415,7 @@ function handleUiSseStream(
 
       const matchesForced = (occ: EventOccurrence): boolean => {
         if (occ.data.table !== table.physicalTable) return false;
-        if (deps.principal && !canReadPhysicalTable(deps.principal, occ.data.table)) {
+        if (effectivePrincipal && !canReadPhysicalTable(effectivePrincipal, occ.data.table)) {
           return false;
         }
         if (forcedFilters.length === 0) return true;
@@ -371,24 +490,170 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
   const method = request.method.toUpperCase();
   const basePath = resolveUiBasePath(request);
   const csrfSecret = deps.uiStore.getCsrfSecret();
+  const secure = isSecureRequest(request, url);
+  const resolvedAuth = resolveEffectiveUiPrincipal(request, deps);
+  const effectivePrincipal = resolvedAuth.principal;
+  const logoutCsrfToken = createCsrfToken(csrfSecret, '_logout');
 
   if (url.pathname === '/app' || url.pathname === '/app/') {
     if (method !== 'GET') {
       return errorHtmlResponse('Método no permitido', 'Solo se permite GET en /app.', 405);
     }
     const allPages = deps.uiStore.listPages().filter((p) => p.enabled);
-    const visiblePages = deps.principal
+    const visiblePages = effectivePrincipal
       ? allPages.filter((p) =>
-          canPerform(deps.principal!, 'read', { baseId: p.baseId, table: p.tableSlug }),
+          canAccessUiPage(effectivePrincipal, p, p.type === 'form' ? 'create' : 'read'),
         )
       : allPages.filter((p) => p.accessMode !== 'authenticated');
-    return htmlResponse(renderIndexPage(visiblePages, basePath));
+    return htmlResponse(
+      renderIndexPage(visiblePages, basePath, {
+        principal: effectivePrincipal,
+        logoutCsrfToken,
+      }),
+    );
   }
 
   const subPath = url.pathname.replace(/^\/app\/?/, '');
   const segments = subPath.split('/').filter(Boolean).map(decodeURIComponent);
   if (segments.length === 0) {
     return errorHtmlResponse('No encontrado', 'Ruta UI inválida.', 404);
+  }
+
+  // GET / POST /app/_login
+  if (segments.length === 1 && segments[0] === '_login') {
+    if (method === 'GET') {
+      const nextPath = sanitizeNextPath(url.searchParams.get('next'), basePath);
+      const csrfToken = createCsrfToken(csrfSecret, '_login');
+      return htmlResponse(renderLoginPage({ basePath, csrfToken, nextPath }));
+    }
+
+    if (method === 'POST') {
+      const rawBody = await parseRequestFields(request);
+      const nextPath = sanitizeNextPath(
+        typeof rawBody.next === 'string' ? rawBody.next : undefined,
+        basePath,
+      );
+      const csrfHeader = request.headers.get('x-csrf-token')?.trim();
+      const submittedCsrf =
+        csrfHeader || (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined);
+
+      if (!verifyCsrfToken(csrfSecret, '_login', submittedCsrf)) {
+        return htmlResponse(
+          renderLoginPage({
+            basePath,
+            csrfToken: createCsrfToken(csrfSecret, '_login'),
+            nextPath,
+            errorMessage: 'Token CSRF inválido o expirado. Inténtalo de nuevo.',
+          }),
+          403,
+        );
+      }
+
+      let sessionPrincipalType: 'root' | 'user' | null = null;
+      let sessionUserId: string | undefined;
+
+      const rawTokenInput = typeof rawBody.token === 'string' ? rawBody.token.trim() : '';
+      const rawUsername = typeof rawBody.username === 'string' ? rawBody.username.trim() : '';
+      const rawPassword = typeof rawBody.password === 'string' ? rawBody.password : '';
+
+      if (rawTokenInput) {
+        if (deps.verifyRootToken && (await deps.verifyRootToken(rawTokenInput))) {
+          sessionPrincipalType = 'root';
+        } else {
+          const userP = deps.authStore.authenticateToken(rawTokenInput);
+          if (userP) {
+            sessionPrincipalType = 'user';
+            sessionUserId = userP.id;
+          }
+        }
+      } else if (rawUsername && rawPassword) {
+        const userP = deps.authStore.authenticatePassword(rawUsername, rawPassword);
+        if (userP) {
+          sessionPrincipalType = 'user';
+          sessionUserId = userP.id;
+        }
+      }
+
+      if (!sessionPrincipalType) {
+        return htmlResponse(
+          renderLoginPage({
+            basePath,
+            csrfToken: createCsrfToken(csrfSecret, '_login'),
+            nextPath,
+            errorMessage: 'Credenciales inválidas o cuenta deshabilitada.',
+          }),
+          401,
+        );
+      }
+
+      const createdSession = deps.uiStore.createSession({
+        principalType: sessionPrincipalType,
+        userId: sessionUserId,
+        ttlSeconds: SESSION_TTL_SECONDS,
+      });
+
+      const headers: Record<string, string> = {
+        location: nextPath,
+        'set-cookie': buildSessionCookie(createdSession.sessionToken, {
+          maxAge: SESSION_TTL_SECONDS,
+          basePath,
+          secure,
+        }),
+      };
+      if (request.headers.get('hx-request') === 'true') {
+        headers['hx-redirect'] = nextPath;
+      }
+
+      return new Response('', {
+        status: 303,
+        headers: {
+          ...SECURITY_HEADERS,
+          ...headers,
+        },
+      });
+    }
+
+    return errorHtmlResponse('Método no permitido', 'Usa GET o POST en /_login.', 405);
+  }
+
+  // POST /app/_logout
+  if (segments.length === 1 && segments[0] === '_logout') {
+    if (method !== 'POST') {
+      return errorHtmlResponse('Método no permitido', 'Usa POST en /_logout.', 405);
+    }
+    const rawBody = await parseRequestFields(request);
+    const csrfHeader = request.headers.get('x-csrf-token')?.trim();
+    const submittedCsrf =
+      csrfHeader || (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined);
+
+    if (!verifyCsrfToken(csrfSecret, '_logout', submittedCsrf)) {
+      return errorHtmlResponse('CSRF inválido', 'Token CSRF inválido al cerrar sesión.', 403);
+    }
+
+    if (resolvedAuth.sessionToken) {
+      deps.uiStore.deleteSession(resolvedAuth.sessionToken);
+    }
+
+    const redirectTo = `${basePath}/_login`;
+    const headers: Record<string, string> = {
+      location: redirectTo,
+      'set-cookie': buildSessionCookie('', {
+        maxAge: 0,
+        basePath,
+        secure,
+      }),
+    };
+    if (request.headers.get('hx-request') === 'true') {
+      headers['hx-redirect'] = redirectTo;
+    }
+
+    return new Response('', {
+      status: 303,
+      headers: {
+        ...SECURITY_HEADERS,
+        ...headers,
+      },
+    });
   }
 
   const slug = segments[0];
@@ -399,22 +664,34 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
 
   // GET /app/:slug
   if (method === 'GET' && segments.length === 1) {
-    if (page.accessMode === 'authenticated' && !deps.principal) {
+    if (page.accessMode === 'authenticated' && !effectivePrincipal) {
+      const acceptsHtml = (request.headers.get('accept') ?? '').toLowerCase().includes('text/html');
+      if (acceptsHtml && !request.headers.get('authorization')) {
+        const loginUrl = `${basePath}/_login?next=${encodeURIComponent(`${basePath}/${page.slug}`)}`;
+        return new Response('', {
+          status: 302,
+          headers: {
+            ...SECURITY_HEADERS,
+            location: loginUrl,
+          },
+        });
+      }
       return errorHtmlResponse(
         'Autenticación requerida',
-        'Esta vista requiere un Bearer token válido.',
+        'Esta vista requiere iniciar sesión o enviar un Bearer token válido.',
         401,
         { 'www-authenticate': 'Bearer' },
       );
     }
     if (
-      deps.principal &&
-      !canPerform(deps.principal, page.type === 'form' ? 'create' : 'read', {
-        baseId: page.baseId,
-        table: page.tableSlug,
-      })
+      effectivePrincipal &&
+      !canAccessUiPage(effectivePrincipal, page, page.type === 'form' ? 'create' : 'read')
     ) {
-      return errorHtmlResponse('Acceso denegado', 'Tu token no tiene permisos suficientes sobre esta tabla.', 403);
+      return errorHtmlResponse(
+        'Acceso denegado',
+        'Tus credenciales no tienen permiso para ver esta página.',
+        403,
+      );
     }
 
     const csrfToken = createCsrfToken(csrfSecret, page.slug);
@@ -422,7 +699,15 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
 
     if (page.type === 'form') {
       return htmlResponse(
-        renderFormPage({ page, table, airtable: deps.airtable, csrfToken, basePath }),
+        renderFormPage({
+          page,
+          table,
+          airtable: deps.airtable,
+          csrfToken,
+          basePath,
+          principal: effectivePrincipal,
+          logoutCsrfToken,
+        }),
       );
     }
 
@@ -443,6 +728,8 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
         searchQuery,
         csrfToken,
         basePath,
+        principal: effectivePrincipal,
+        logoutCsrfToken,
       }),
     );
   }
@@ -450,16 +737,16 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
   // GET /app/:slug/fragment
   if (method === 'GET' && segments.length === 2 && segments[1] === 'fragment') {
     if (page.type === 'form' || page.accessMode !== 'public_read') {
-      if (!deps.principal) {
-        return errorHtmlResponse('Autenticación requerida', 'Se requiere Bearer token.', 401, {
+      if (!effectivePrincipal) {
+        return errorHtmlResponse('Autenticación requerida', 'Se requiere iniciar sesión o Bearer token.', 401, {
           'www-authenticate': 'Bearer',
         });
       }
-      if (!canPerform(deps.principal, 'read', { baseId: page.baseId, table: page.tableSlug })) {
-        return errorHtmlResponse('Acceso denegado', 'Sin permiso de lectura.', 403);
+      if (!canAccessUiPage(effectivePrincipal, page, 'read')) {
+        return errorHtmlResponse('Acceso denegado', 'Sin permiso de lectura en esta página.', 403);
       }
-    } else if (deps.principal && !canPerform(deps.principal, 'read', { baseId: page.baseId, table: page.tableSlug })) {
-      return errorHtmlResponse('Acceso denegado', 'Sin permiso de lectura.', 403);
+    } else if (effectivePrincipal && !canAccessUiPage(effectivePrincipal, page, 'read')) {
+      return errorHtmlResponse('Acceso denegado', 'Sin permiso de lectura en esta página.', 403);
     }
 
     const csrfToken = createCsrfToken(csrfSecret, page.slug);
@@ -486,38 +773,40 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
   // GET /app/:slug/events (SSE en vivo)
   if (method === 'GET' && segments.length === 2 && segments[1] === 'events') {
     if (page.type === 'form' || page.accessMode !== 'public_read') {
-      if (!deps.principal) {
-        return errorHtmlResponse('Autenticación requerida', 'Se requiere Bearer token.', 401, {
+      if (!effectivePrincipal) {
+        return errorHtmlResponse('Autenticación requerida', 'Se requiere iniciar sesión o Bearer token.', 401, {
           'www-authenticate': 'Bearer',
         });
       }
       if (
-        !canPerform(deps.principal, 'events', { baseId: page.baseId, table: page.tableSlug }) ||
-        !canPerform(deps.principal, 'read', { baseId: page.baseId, table: page.tableSlug })
+        !canAccessUiPage(effectivePrincipal, page, 'events') ||
+        !canAccessUiPage(effectivePrincipal, page, 'read')
       ) {
-        return errorHtmlResponse('Acceso denegado', 'Sin permiso para eventos SSE.', 403);
+        return errorHtmlResponse('Acceso denegado', 'Sin permiso para eventos SSE en esta página.', 403);
       }
+    } else if (effectivePrincipal && !canAccessUiPage(effectivePrincipal, page, 'read')) {
+      return errorHtmlResponse('Acceso denegado', 'Sin permiso para esta página.', 403);
     }
     const table = deps.airtable.getTable(page.baseId, page.tableSlug);
     const view = page.viewId ? deps.airtable.getView(page.viewId) : null;
     const forcedFilters = [...(view?.filters ?? []), ...page.forcedFilters];
-    return handleUiSseStream(request, deps, page, table, forcedFilters);
+    return handleUiSseStream(request, deps, effectivePrincipal, page, table, forcedFilters);
   }
 
   // POST /app/:slug/records
   if (method === 'POST' && segments.length === 2 && segments[1] === 'records') {
     if (page.type === 'form') {
       if (page.accessMode === 'authenticated') {
-        if (!deps.principal) {
-          return errorHtmlResponse('Autenticación requerida', 'Se requiere Bearer token.', 401, {
+        if (!effectivePrincipal) {
+          return errorHtmlResponse('Autenticación requerida', 'Se requiere iniciar sesión o Bearer token.', 401, {
             'www-authenticate': 'Bearer',
           });
         }
-        if (!canPerform(deps.principal, 'create', { baseId: page.baseId, table: page.tableSlug })) {
-          return errorHtmlResponse('Acceso denegado', 'Sin permiso de creación.', 403);
+        if (!canAccessUiPage(effectivePrincipal, page, 'create')) {
+          return errorHtmlResponse('Acceso denegado', 'Sin permiso de creación en este formulario.', 403);
         }
-      } else if (deps.principal && !canPerform(deps.principal, 'create', { baseId: page.baseId, table: page.tableSlug })) {
-        return errorHtmlResponse('Acceso denegado', 'Sin permiso de creación.', 403);
+      } else if (effectivePrincipal && !canAccessUiPage(effectivePrincipal, page, 'create')) {
+        return errorHtmlResponse('Acceso denegado', 'Sin permiso de creación en este formulario.', 403);
       }
 
       const rawBody = await parseRequestFields(request);
@@ -590,12 +879,12 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
     if (page.accessMode !== 'authenticated' || !page.allowCreate) {
       return errorHtmlResponse('Operación no permitida', 'Esta vista no admite creación de registros.', 403);
     }
-    if (!deps.principal) {
-      return errorHtmlResponse('Autenticación requerida', 'Se requiere Bearer token.', 401, {
+    if (!effectivePrincipal) {
+      return errorHtmlResponse('Autenticación requerida', 'Se requiere iniciar sesión o Bearer token.', 401, {
         'www-authenticate': 'Bearer',
       });
     }
-    if (!canPerform(deps.principal, 'create', { baseId: page.baseId, table: page.tableSlug })) {
+    if (!canAccessUiPage(effectivePrincipal, page, 'create')) {
       return errorHtmlResponse('Acceso denegado', 'Sin permiso de creación.', 403);
     }
 
@@ -646,12 +935,12 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
     if (page.type === 'form' || page.accessMode !== 'authenticated' || !page.allowUpdate) {
       return errorHtmlResponse('Operación no permitida', 'Esta vista no admite edición.', 403);
     }
-    if (!deps.principal) {
-      return errorHtmlResponse('Autenticación requerida', 'Se requiere Bearer token.', 401, {
+    if (!effectivePrincipal) {
+      return errorHtmlResponse('Autenticación requerida', 'Se requiere iniciar sesión o Bearer token.', 401, {
         'www-authenticate': 'Bearer',
       });
     }
-    if (!canPerform(deps.principal, 'update', { baseId: page.baseId, table: page.tableSlug })) {
+    if (!canAccessUiPage(effectivePrincipal, page, 'update')) {
       return errorHtmlResponse('Acceso denegado', 'Sin permiso de actualización.', 403);
     }
 
@@ -704,12 +993,12 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
     if (page.type === 'form' || page.accessMode !== 'authenticated' || !page.allowDelete) {
       return errorHtmlResponse('Operación no permitida', 'Esta vista no admite borrado.', 403);
     }
-    if (!deps.principal) {
-      return errorHtmlResponse('Autenticación requerida', 'Se requiere Bearer token.', 401, {
+    if (!effectivePrincipal) {
+      return errorHtmlResponse('Autenticación requerida', 'Se requiere iniciar sesión o Bearer token.', 401, {
         'www-authenticate': 'Bearer',
       });
     }
-    if (!canPerform(deps.principal, 'delete', { baseId: page.baseId, table: page.tableSlug })) {
+    if (!canAccessUiPage(effectivePrincipal, page, 'delete')) {
       return errorHtmlResponse('Acceso denegado', 'Sin permiso de borrado.', 403);
     }
 

@@ -1,5 +1,6 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { SqlDriver, SqlParam } from '../db/sqlDriver.js';
+import type { UserRole } from '../auth/authTypes.js';
 import {
   UI_PAGE_SLUG_RE,
   UiAccessModeSchema,
@@ -35,6 +36,8 @@ interface StoredPageConfig {
   groupBy?: string;
   forcedFilters?: UiPageRecord['forcedFilters'];
   sorts?: UiPageRecord['sorts'];
+  allowedUsers?: string[];
+  allowedRoles?: UserRole[];
   allowCreate?: boolean;
   allowUpdate?: boolean;
   allowDelete?: boolean;
@@ -73,7 +76,80 @@ export class UiStore {
         "key" TEXT PRIMARY KEY,
         "value" TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS "_mcp_ui_sessions" (
+        "token_hash" TEXT PRIMARY KEY,
+        "principal_type" TEXT NOT NULL,
+        "user_id" TEXT,
+        "expires_at" TEXT NOT NULL,
+        "created_at" TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS "_idx_mcp_ui_sessions_expires"
+        ON "_mcp_ui_sessions" ("expires_at");
     `);
+  }
+
+  createSession(opts: {
+    principalType: 'root' | 'user';
+    userId?: string;
+    ttlSeconds?: number;
+  }): { sessionToken: string; expiresAt: string } {
+    const rawToken = randomBytes(32).toString('base64url');
+    const tokenHash = createHash('sha256').update(rawToken, 'utf8').digest('hex');
+    const nowMs = Date.now();
+    const ttlMs = Math.max(60, opts.ttlSeconds ?? 86_400) * 1000;
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+
+    this.driver.run(
+      `INSERT INTO "_mcp_ui_sessions" ("token_hash", "principal_type", "user_id", "expires_at", "created_at")
+       VALUES (?, ?, ?, ?, ?)`,
+      tokenHash,
+      opts.principalType,
+      opts.userId ?? null,
+      expiresAt,
+      createdAt,
+    );
+    return { sessionToken: rawToken, expiresAt };
+  }
+
+  resolveSession(rawToken: string): {
+    principalType: 'root' | 'user';
+    userId?: string;
+    expiresAt: string;
+  } | null {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return null;
+    const tokenHash = createHash('sha256').update(trimmed, 'utf8').digest('hex');
+    const row = this.driver.get<{
+      token_hash: string;
+      principal_type: string;
+      user_id: string | null;
+      expires_at: string;
+    }>(`SELECT * FROM "_mcp_ui_sessions" WHERE "token_hash" = ? LIMIT 1`, tokenHash);
+    if (!row) return null;
+
+    const expMs = Date.parse(row.expires_at);
+    if (Number.isNaN(expMs) || expMs <= Date.now()) {
+      this.driver.run(`DELETE FROM "_mcp_ui_sessions" WHERE "token_hash" = ?`, tokenHash);
+      return null;
+    }
+
+    return {
+      principalType: row.principal_type === 'root' ? 'root' : 'user',
+      userId: row.user_id ?? undefined,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  deleteSession(rawToken: string): void {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return;
+    const tokenHash = createHash('sha256').update(trimmed, 'utf8').digest('hex');
+    this.driver.run(`DELETE FROM "_mcp_ui_sessions" WHERE "token_hash" = ?`, tokenHash);
+  }
+
+  deleteSessionsForUser(userId: string): void {
+    this.driver.run(`DELETE FROM "_mcp_ui_sessions" WHERE "user_id" = ?`, userId);
   }
 
   getCsrfSecret(): string {
@@ -112,6 +188,8 @@ export class UiStore {
       tableSlug: raw.table_slug,
       viewId: cfg.viewId,
       accessMode,
+      allowedUsers: cfg.allowedUsers ?? [],
+      allowedRoles: cfg.allowedRoles ?? [],
       enabled: Boolean(raw.enabled),
       fields: cfg.fields,
       hiddenDefaults: cfg.hiddenDefaults,
@@ -138,7 +216,7 @@ export class UiStore {
     if (!UI_PAGE_SLUG_RE.test(slug)) {
       throw new Error(`Slug inválido "${slug}".`);
     }
-    const reserved = new Set(['api', 'mcp', 'health', 'static', 'assets']);
+    const reserved = new Set(['api', 'mcp', 'health', 'static', 'assets', '_login', '_logout']);
     if (reserved.has(slug)) {
       throw new Error(`El slug "${slug}" está reservado.`);
     }
@@ -154,6 +232,8 @@ export class UiStore {
       groupBy: page.groupBy,
       forcedFilters: page.forcedFilters,
       sorts: page.sorts,
+      allowedUsers: page.allowedUsers,
+      allowedRoles: page.allowedRoles,
       allowCreate: page.allowCreate,
       allowUpdate: page.allowUpdate,
       allowDelete: page.allowDelete,
@@ -205,6 +285,8 @@ export class UiStore {
       baseId: input.baseId,
       tableSlug: input.table,
       accessMode: input.accessMode,
+      allowedUsers: input.allowedUsers ?? [],
+      allowedRoles: input.allowedRoles ?? [],
       enabled: input.enabled ?? true,
       fields: input.fields,
       hiddenDefaults: input.hiddenDefaults ?? {},
@@ -239,6 +321,8 @@ export class UiStore {
       tableSlug: input.table,
       viewId: input.viewId,
       accessMode: input.accessMode,
+      allowedUsers: input.allowedUsers ?? [],
+      allowedRoles: input.allowedRoles ?? [],
       enabled: input.enabled ?? true,
       visibleFields: input.visibleFields,
       groupBy: input.groupBy,
@@ -347,6 +431,8 @@ export class UiStore {
       forcedFilters: patch.forcedFilters ?? current.forcedFilters,
       sorts: patch.sorts ?? current.sorts,
       accessMode: nextAccessMode,
+      allowedUsers: patch.allowedUsers ?? current.allowedUsers,
+      allowedRoles: patch.allowedRoles ?? current.allowedRoles,
       allowCreate: current.type === 'form' ? true : nextAllowCreate,
       allowUpdate: current.type === 'form' ? false : nextAllowUpdate,
       allowDelete: current.type === 'form' ? false : nextAllowDelete,
@@ -371,6 +457,8 @@ export class UiStore {
       groupBy: updated.groupBy,
       forcedFilters: updated.forcedFilters,
       sorts: updated.sorts,
+      allowedUsers: updated.allowedUsers,
+      allowedRoles: updated.allowedRoles,
       allowCreate: updated.allowCreate,
       allowUpdate: updated.allowUpdate,
       allowDelete: updated.allowDelete,

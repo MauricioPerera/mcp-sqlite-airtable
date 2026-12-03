@@ -176,7 +176,8 @@ Un agente con permisos `admin` (o el token raíz `MCP_API_TOKEN`) puede emitir B
 ### Vistas y Formularios HTMX gobernados por MCP (`ui_*`, `7` en total — `61` herramientas totales)
 Permite que el agente genere y publique formularios, tablas, tableros Kanban y listas HTML reactivas con HTMX + SSE sobre `/app/:slug` (y `/w/<workspaceId>/app/:slug` en Cloudflare Workers), sin exponer HTML arbitrario ni perder validaciones, fórmulas o automatizaciones:
 - `ui_create_form`: publica formularios tipados (`public_submit` o `authenticated`) con protección CSRF HMAC-SHA256, *honeypot* y `hiddenDefaults` anti-*mass assignment*.
-- `ui_create_page`: publica vistas `table`, `kanban` o `list` con búsqueda en vivo, `forcedFilters` en servidor y actualización en tiempo real vía `hx-ext="sse"`.
+- `ui_create_page`: publica vistas `table`, `kanban` o `list` con búsqueda en vivo, `forcedFilters` en servidor, restricción granular por página (`allowedUsers` / `allowedRoles`) y actualización en tiempo real vía `hx-ext="sse"`.
+- **Login web con sesión `HttpOnly`:** `/app/_login` y `/app/_logout` permiten iniciar sesión en el navegador con **usuario + contraseña** (PBKDF2-SHA256 opcional en `auth_create_user` / `auth_update_user`) o con **token `mcp_u_...`**, manteniendo `/mcp`, `/health` y `/api/v1/*` 100% *Bearer-only*.
 - `ui_list_pages`, `ui_get_page`, `ui_update_page`, `ui_delete_page`, `ui_render_preview` + recursos `sqlite://ui/pages` y `sqlite://ui/pages/{slug}`.
 
 ### Verificación de webhooks HMAC-SHA256
