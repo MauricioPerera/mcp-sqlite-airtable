@@ -362,6 +362,9 @@ export async function startHttpServer(
       const rootSecretFp = options.apiToken
         ? createHash('sha256').update(options.apiToken, 'utf8').digest('hex')
         : undefined;
+      const remoteIp = req.socket?.remoteAddress;
+      const isLoopbackPeer =
+        remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
       void forwardNodeToWebHandler(req, res, reqUrl, (webReq) =>
         handleUiRequest(webReq, {
           uiStore,
@@ -370,6 +373,8 @@ export async function startHttpServer(
           hub: options.hub,
           authStore,
           principal,
+          clientIp: remoteIp,
+          trustProxyHeaders: isLoopbackPeer,
           verifyRootToken: (token) =>
             Boolean(options.apiToken && constantTimeTokenMatch(token, options.apiToken)),
           getRootSecretFingerprint: () => rootSecretFp,

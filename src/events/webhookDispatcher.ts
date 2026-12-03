@@ -215,9 +215,20 @@ export class BoundedWebhookQueue {
   private activeCount = 0;
   private readonly pending: Array<() => void> = [];
 
-  constructor(private readonly maxConcurrency = 4) {}
+  constructor(
+    private readonly maxConcurrency = 4,
+    private readonly maxPending = 1_000,
+  ) {}
 
   enqueue<T>(task: () => Promise<T>): Promise<T> {
+    if (this.activeCount >= this.maxConcurrency && this.pending.length >= this.maxPending) {
+      return Promise.reject(
+        new Error(
+          `Webhook queue saturated: maxPending (${this.maxPending}) reached.`,
+        ),
+      );
+    }
+
     return new Promise<T>((resolve, reject) => {
       const run = () => {
         this.activeCount++;

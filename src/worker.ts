@@ -436,6 +436,7 @@ export class AirtableMcpAgent extends Agent<Env> {
           hub,
           authStore,
           principal: auth.principal,
+          trustProxyHeaders: true,
           verifyRootToken: (token) =>
             Boolean(this.env.MCP_API_TOKEN) &&
             verifyBearerToken(`Bearer ${token}`, this.env.MCP_API_TOKEN!),

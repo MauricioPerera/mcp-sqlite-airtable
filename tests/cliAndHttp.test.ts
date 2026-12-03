@@ -5,7 +5,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { SqliteStore } from '../src/db/sqliteStore.js';
 import { EventHub } from '../src/events/eventHub.js';
 import { startHttpServer, type HttpServerHandle } from '../src/mcp/httpServer.js';
-import { parseCliArgs } from '../src/index.js';
+import { assertSafeHttpBindConfig, parseCliArgs } from '../src/index.js';
 import { parseClientCliArgs } from '../src/client/cli.js';
 import { EventLogClient } from '../src/client/eventLogClient.js';
 import { encodeCursor } from '../src/types.js';
@@ -388,5 +388,32 @@ describe('CLI validation, Node HTTP Security, Stdio E2E & EventLogClient fixes (
     await Promise.allSettled([startP, stopP]);
     expect(activeCount).toBe(0);
     expect(store.listSubscriptions()).toHaveLength(0);
+  });
+
+  it('assertSafeHttpBindConfig rechaza host no loopback sin --token salvo opt-in explícito', () => {
+    expect(() =>
+      assertSafeHttpBindConfig({ transport: 'stdio', host: '0.0.0.0' }, false),
+    ).not.toThrow();
+    expect(() =>
+      assertSafeHttpBindConfig({ transport: 'http', host: '127.0.0.1' }, false),
+    ).not.toThrow();
+    expect(() =>
+      assertSafeHttpBindConfig({ transport: 'http', host: '::1' }, false),
+    ).not.toThrow();
+    expect(() =>
+      assertSafeHttpBindConfig({ transport: 'http', host: 'localhost' }, false),
+    ).not.toThrow();
+    expect(() =>
+      assertSafeHttpBindConfig({ transport: 'http', host: '0.0.0.0' }, false),
+    ).toThrow(/Refusing to bind HTTP server/i);
+    expect(() =>
+      assertSafeHttpBindConfig(
+        { transport: 'http', host: '0.0.0.0', apiToken: 'tok-secret' },
+        false,
+      ),
+    ).not.toThrow();
+    expect(() =>
+      assertSafeHttpBindConfig({ transport: 'http', host: '0.0.0.0' }, true),
+    ).not.toThrow();
   });
 });

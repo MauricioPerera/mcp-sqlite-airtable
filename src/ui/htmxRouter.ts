@@ -45,11 +45,13 @@ interface RateBucket {
 
 const uiRateBuckets = new Map<string, RateBucket>();
 
-function getRateClientKey(request: Request, scope: string): string {
-  const ip =
-    request.headers.get('cf-connecting-ip')?.trim() ||
-    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-    'local';
+function getRateClientKey(request: Request, deps: UiRouterDeps, scope: string): string {
+  const ip = deps.trustProxyHeaders
+    ? request.headers.get('cf-connecting-ip')?.trim() ||
+      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+      deps.clientIp ||
+      'local'
+    : (deps.clientIp ?? 'local');
   return `${scope}:${ip}`;
 }
 
@@ -461,7 +463,7 @@ function buildAllowedPayloadFromSubmission(opts: {
   return result;
 }
 
-function resolveViewWritableFields(
+export function resolveViewWritableFields(
   table: AirtableTable,
   page: UiPageRecord,
   combinedFilters: FilterCondition[],
@@ -498,12 +500,29 @@ function canExpandLinksForPrincipal(
     .every((target) => canPerform(principal, 'read', { baseId: page.baseId, table: target }));
 }
 
+function extractForcedEqualityDefaults(filters: FilterCondition[]): Record<string, unknown> {
+  const defaults: Record<string, unknown> = {};
+  for (const f of filters) {
+    if (f.operator === 'eq' && f.column !== 'id') {
+      defaults[f.column] = f.value;
+    }
+  }
+  return defaults;
+}
+
 function loadPageRecords(
   deps: UiRouterDeps,
   page: UiPageRecord,
   principal: AuthPrincipal | null,
   options: { searchQuery: string; limit: number; offset: number },
-): { table: AirtableTable; rows: Record<string, unknown>[]; total: number; combinedFilters: FilterCondition[] } {
+): {
+  table: AirtableTable;
+  rows: Record<string, unknown>[];
+  total: number;
+  combinedFilters: FilterCondition[];
+  viewVisibleFields?: string[];
+  writableFieldNames: string[];
+} {
   const table = deps.airtable.getTable(page.baseId, page.tableSlug);
   const view = page.viewId ? deps.airtable.getView(page.viewId) : null;
   const combinedFilters: FilterCondition[] = [
@@ -519,33 +538,69 @@ function loadPageRecords(
         ]),
       ]
     : view?.visibleFields;
-
-  const readRes = deps.airtable.readRecords(page.baseId, page.tableSlug, {
-    filters: combinedFilters,
-    sorts,
-    visibleFields,
-    limit: options.searchQuery ? 200 : options.limit,
-    offset: options.searchQuery ? 0 : options.offset,
-    expandLinks: canExpandLinksForPrincipal(deps, principal, page),
-  });
+  const writableFieldNames = resolveViewWritableFields(
+    table,
+    page,
+    combinedFilters,
+    view?.visibleFields,
+  );
+  const expandLinks = canExpandLinksForPrincipal(deps, principal, page);
 
   if (!options.searchQuery.trim()) {
-    return { table, rows: readRes.rows, total: readRes.total, combinedFilters };
+    const readRes = deps.airtable.readRecords(page.baseId, page.tableSlug, {
+      filters: combinedFilters,
+      sorts,
+      visibleFields,
+      limit: options.limit,
+      offset: options.offset,
+      expandLinks,
+    });
+    return {
+      table,
+      rows: readRes.rows,
+      total: readRes.total,
+      combinedFilters,
+      viewVisibleFields: view?.visibleFields,
+      writableFieldNames,
+    };
   }
 
   const needle = options.searchQuery.trim().toLowerCase();
-  const matched = readRes.rows.filter((row) =>
-    Object.values(row).some((val) => {
-      if (val === null || val === undefined) return false;
-      const text = typeof val === 'object' ? JSON.stringify(val) : String(val);
-      return text.toLowerCase().includes(needle);
-    }),
-  );
+  const matched: Record<string, unknown>[] = [];
+  const PAGE_SIZE = 200;
+  const MAX_SEARCH_SCAN = 2_000;
+  let scanOffset = 0;
+
+  while (scanOffset < MAX_SEARCH_SCAN) {
+    const batch = deps.airtable.readRecords(page.baseId, page.tableSlug, {
+      filters: combinedFilters,
+      sorts,
+      visibleFields,
+      limit: PAGE_SIZE,
+      offset: scanOffset,
+      expandLinks,
+    });
+    for (const row of batch.rows) {
+      const hit = Object.values(row).some((val) => {
+        if (val === null || val === undefined) return false;
+        const text = typeof val === 'object' ? JSON.stringify(val) : String(val);
+        return text.toLowerCase().includes(needle);
+      });
+      if (hit) matched.push(row);
+    }
+    scanOffset += batch.rows.length;
+    if (batch.rows.length < PAGE_SIZE || scanOffset >= batch.total) {
+      break;
+    }
+  }
+
   return {
     table,
     rows: matched.slice(options.offset, options.offset + options.limit),
     total: matched.length,
     combinedFilters,
+    viewVisibleFields: view?.visibleFields,
+    writableFieldNames,
   };
 }
 
@@ -784,6 +839,15 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
   if (segments.length === 1 && segments[0] === '_login') {
     if (method === 'GET') {
       const nextPath = sanitizeNextPath(url.searchParams.get('next'), basePath);
+      if (effectivePrincipal) {
+        return new Response('', {
+          status: 302,
+          headers: {
+            ...SECURITY_HEADERS,
+            location: nextPath,
+          },
+        });
+      }
       const csrfToken = createCsrfToken(csrfSecret, '_login');
       return htmlResponse(renderLoginPage({ basePath, csrfToken, nextPath }));
     }
@@ -811,7 +875,7 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
         );
       }
 
-      const loginRateKey = getRateClientKey(request, 'login');
+      const loginRateKey = getRateClientKey(request, deps, 'login');
       if (!checkRateLimitCount(loginRateKey, 20)) {
         return htmlResponse(
           renderLoginPage({
@@ -1008,6 +1072,8 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
         basePath,
         principal: effectivePrincipal,
         logoutCsrfToken,
+        viewVisibleFields: loaded.viewVisibleFields,
+        writableFieldNames: loaded.writableFieldNames,
       }),
     );
   }
@@ -1044,6 +1110,10 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
         searchQuery,
         csrfToken,
         basePath,
+        principal: effectivePrincipal,
+        viewVisibleFields: loaded.viewVisibleFields,
+        writableFieldNames: loaded.writableFieldNames,
+        airtable: deps.airtable,
       }),
     );
   }
@@ -1089,7 +1159,7 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
 
       assertSameOriginMutation(request, url);
       if (page.accessMode === 'public_submit') {
-        const submitRateKey = getRateClientKey(request, `submit:${page.slug}`);
+        const submitRateKey = getRateClientKey(request, deps, `submit:${page.slug}`);
         if (!checkRateLimitCount(submitRateKey, 30)) {
           return htmlResponse(
             renderFormFeedback({
@@ -1214,7 +1284,10 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
         fromForm,
         includeAbsentCheckboxes: fromForm,
       });
-      deps.airtable.createRecord(page.baseId, page.tableSlug, payload);
+      deps.airtable.createRecord(page.baseId, page.tableSlug, {
+        ...payload,
+        ...extractForcedEqualityDefaults(combinedFilters),
+      });
     } catch (err) {
       return viewMutationErrorResponse(
         request,
@@ -1241,6 +1314,10 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
         searchQuery: '',
         csrfToken,
         basePath,
+        principal: effectivePrincipal,
+        viewVisibleFields: loaded.viewVisibleFields,
+        writableFieldNames: loaded.writableFieldNames,
+        airtable: deps.airtable,
       }),
       201,
     );
@@ -1332,6 +1409,10 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
         searchQuery: '',
         csrfToken,
         basePath,
+        principal: effectivePrincipal,
+        viewVisibleFields: loaded.viewVisibleFields,
+        writableFieldNames: loaded.writableFieldNames,
+        airtable: deps.airtable,
       }),
     );
   }
@@ -1402,6 +1483,10 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
         searchQuery: '',
         csrfToken,
         basePath,
+        principal: effectivePrincipal,
+        viewVisibleFields: loaded.viewVisibleFields,
+        writableFieldNames: loaded.writableFieldNames,
+        airtable: deps.airtable,
       }),
     );
   }

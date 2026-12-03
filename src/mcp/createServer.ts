@@ -430,6 +430,17 @@ export function createSqliteMcpServer(
     },
     async ({ table, ifExists }) => {
       assertPermission(getPrincipal(), 'schema', { physicalTable: table });
+      if (options?.airtable) {
+        const match = options.airtable.findTableByPhysicalName(table);
+        if (match) {
+          assertPermission(getPrincipal(), 'schema', {
+            baseId: match.baseId,
+            table: match.tableSlug,
+          });
+          const deleted = options.airtable.deleteTable(match.baseId, match.tableSlug);
+          return jsonResult({ dropped: deleted.deleted, table });
+        }
+      }
       return jsonResult(store.dropTable(table, ifExists));
     },
   );

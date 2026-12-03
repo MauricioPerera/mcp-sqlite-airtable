@@ -4,7 +4,7 @@ import { isVirtualField } from '../airtable/fieldEngine.js';
 import type { AirtableEngine } from '../airtable/airtableEngine.js';
 import { assertPermission, canPerform, type AuthPrincipal } from '../auth/authTypes.js';
 import { renderFormPage, renderViewPage } from '../ui/htmxRenderer.js';
-import { createCsrfToken } from '../ui/htmxRouter.js';
+import { createCsrfToken, resolveViewWritableFields } from '../ui/htmxRouter.js';
 import type { EventHub } from '../events/eventHub.js';
 import type { UiStore } from '../ui/uiStore.js';
 import {
@@ -388,11 +388,11 @@ export function attachUiSurface(
       const csrfToken = createCsrfToken(uiStore.getCsrfSecret(), page.slug);
       const safeBasePath = /^(\/w\/[A-Za-z0-9_-]{1,64})?\/app$/.test(basePath) ? basePath : '/app';
 
+      const principal = getPrincipal();
       let html: string;
       if (page.type === 'form') {
-        html = renderFormPage({ page, table, airtable, csrfToken, basePath: safeBasePath });
+        html = renderFormPage({ page, table, airtable, principal, csrfToken, basePath: safeBasePath });
       } else {
-        const principal = getPrincipal();
         const view = page.viewId ? airtable.getView(page.viewId) : null;
         const filters = [...(view?.filters ?? []), ...page.forcedFilters];
         const sorts = page.sorts.length > 0 ? page.sorts : (view?.sorts ?? []);
@@ -407,6 +407,12 @@ export function attachUiSurface(
               ]),
             ]
           : view?.visibleFields;
+        const writableFieldNames = resolveViewWritableFields(
+          table,
+          page,
+          filters,
+          view?.visibleFields,
+        );
         const readRes = airtable.readRecords(page.baseId, page.tableSlug, {
           filters,
           sorts,
@@ -419,6 +425,9 @@ export function attachUiSurface(
           page,
           table,
           airtable,
+          principal,
+          viewVisibleFields: view?.visibleFields,
+          writableFieldNames,
           rows: readRes.rows,
           total: readRes.total,
           limit: page.pageSize,

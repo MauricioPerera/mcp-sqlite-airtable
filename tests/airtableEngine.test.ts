@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { SqliteStore } from '../src/db/sqliteStore.js';
 import { EventHub } from '../src/events/eventHub.js';
 import { AirtableEngine } from '../src/airtable/airtableEngine.js';
+import { UiStore } from '../src/ui/uiStore.js';
 
 function waitFor<T>(
   predicate: () => T | undefined,
@@ -394,5 +395,97 @@ describe('AirtableEngine (Alternativa Headless a Airtable)', () => {
     expect(airtable.readRecords('default', 'ping_loop').total).toBe(3); // inicial + depth 1 + depth 2
     const loopRuns = airtable.automations.listRuns(loopAuto.id);
     expect(loopRuns.some((r) => r.status === 'skipped_depth')).toBe(true);
+  });
+
+  it('limpia enlaces colgantes al eliminar registro y cascada esquema en _mcp_ui_pages y deleteTable', () => {
+    const { store, airtable } = setupEngine();
+    const uiStore = new UiStore(store.getDriver());
+
+    airtable.createBase('crm_cascade', 'CRM Cascade');
+    airtable.createTable({
+      baseId: 'crm_cascade',
+      slug: 'accounts',
+      fields: [{ name: 'name', type: 'text', required: true }],
+    });
+    airtable.createTable({
+      baseId: 'crm_cascade',
+      slug: 'deals',
+      fields: [
+        { name: 'title', type: 'text', required: true },
+        { name: 'primary_account', type: 'link', options: { targetTable: 'accounts', multiple: false } },
+        { name: 'all_accounts', type: 'link', options: { targetTable: 'accounts', multiple: true } },
+        { name: 'stage', type: 'text' },
+      ],
+    });
+
+    const acc1 = airtable.createRecord('crm_cascade', 'accounts', { name: 'Acme' }).row;
+    const acc2 = airtable.createRecord('crm_cascade', 'accounts', { name: 'Beta' }).row;
+    const deal = airtable.createRecord('crm_cascade', 'deals', {
+      title: 'Mega Deal',
+      primary_account: acc1.id,
+      all_accounts: [acc1.id, acc2.id],
+      stage: 'open',
+    }).row;
+
+    // Borrar acc1 limpia tanto single-link (NULL) como multi-link (quita acc1.id del array)
+    const delAcc1 = airtable.deleteRecord('crm_cascade', 'accounts', acc1.id as number);
+    expect(delAcc1.deleted).toBe(true);
+    const dealAfter = airtable.getRecord('crm_cascade', 'deals', deal.id as number)!;
+    expect(dealAfter.primary_account).toBeNull();
+    expect(dealAfter.all_accounts).toEqual([String(acc2.id)]);
+
+    // Crear vista + páginas UI para verificar cascada en updateField, deleteField, deleteView y deleteTable
+    const view = airtable.createView({
+      baseId: 'crm_cascade',
+      tableSlug: 'deals',
+      name: 'Open Deals',
+      visibleFields: ['title', 'stage'],
+    });
+    const page = uiStore.createPage({
+      slug: 'deals-ui',
+      type: 'kanban',
+      title: 'Deals UI',
+      baseId: 'crm_cascade',
+      table: 'deals',
+      accessMode: 'authenticated',
+      viewId: view.id,
+      groupBy: 'stage',
+      visibleFields: ['title', 'stage'],
+      forcedFilters: [{ column: 'stage', operator: 'eq', value: 'open' }],
+      allowCreate: true,
+      allowUpdate: true,
+      allowDelete: false,
+      liveSse: true,
+      pageSize: 25,
+    });
+
+    // Renombrar stage -> pipeline_stage actualiza _mcp_ui_pages
+    airtable.updateField('crm_cascade', 'deals', 'stage', { newName: 'pipeline_stage' });
+    let updatedPage = uiStore.getPageById(page.id)!;
+    expect(updatedPage.groupBy).toBe('pipeline_stage');
+    expect(updatedPage.visibleFields).toEqual(['title', 'pipeline_stage']);
+    expect(updatedPage.forcedFilters[0].column).toBe('pipeline_stage');
+
+    // Eliminar vista limpia viewId en _mcp_ui_pages
+    expect(airtable.deleteView(view.id)).toBe(true);
+    updatedPage = uiStore.getPageById(page.id)!;
+    expect(updatedPage.viewId).toBeUndefined();
+
+    // Eliminar campo pipeline_stage limpia forcedFilters, visibleFields y groupBy en _mcp_ui_pages
+    airtable.deleteField('crm_cascade', 'deals', 'pipeline_stage');
+    updatedPage = uiStore.getPageById(page.id)!;
+    expect(updatedPage.groupBy).toBeUndefined();
+    expect(updatedPage.visibleFields).toEqual(['title']);
+    expect(updatedPage.forcedFilters).toEqual([]);
+
+    // No se puede eliminar accounts mientras deals tenga campos link hacia accounts
+    expect(() => airtable.deleteTable('crm_cascade', 'accounts')).toThrow(/enlaza hacia ella/i);
+
+    // Eliminar tabla deals borra metadatos y página UI asociada, luego permite borrar accounts y base
+    const delDeals = airtable.deleteTable('crm_cascade', 'deals');
+    expect(delDeals.deleted).toBe(true);
+    expect(uiStore.getPageById(page.id)).toBeNull();
+    expect(airtable.deleteTable('crm_cascade', 'accounts').deleted).toBe(true);
+    expect(airtable.deleteBase('crm_cascade').deleted).toBe(true);
   });
 });

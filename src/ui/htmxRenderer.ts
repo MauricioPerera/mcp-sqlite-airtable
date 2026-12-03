@@ -1,7 +1,7 @@
 import { isVirtualField } from '../airtable/fieldEngine.js';
 import type { AirtableEngine } from '../airtable/airtableEngine.js';
 import type { AirtableFieldDefinition, AirtableTable } from '../airtable/types.js';
-import type { AuthPrincipal } from '../auth/authTypes.js';
+import { canPerform, type AuthPrincipal } from '../auth/authTypes.js';
 import type { UiFormFieldConfig, UiPageRecord } from './uiTypes.js';
 
 export function escapeHtml(raw: unknown): string {
@@ -27,10 +27,15 @@ export function loadLinkOptionsMap(
   airtable: AirtableEngine,
   baseId: string,
   fields: AirtableFieldDefinition[],
+  principal?: AuthPrincipal | null,
 ): Map<string, LinkOption[]> {
   const out = new Map<string, LinkOption[]>();
   for (const field of fields) {
     if (field.type !== 'link' || !field.options.targetTable) continue;
+    if (principal && !canPerform(principal, 'read', { baseId, table: field.options.targetTable })) {
+      out.set(field.name, []);
+      continue;
+    }
     try {
       const targetTable = airtable.getTable(baseId, field.options.targetTable);
       const res = airtable.readRecords(baseId, field.options.targetTable, { limit: 200 });
@@ -177,12 +182,13 @@ function renderFieldInput(
     case 'link': {
       const opts = linkOptionsMap.get(field.name) ?? [];
       const multiple = Boolean(field.options.multiple);
+      const multiDefaults = multiple && Array.isArray(rawDefault) ? rawDefault.map(String) : [];
       const renderedOpts = [
         ...(multiple ? [] : [`<option value="">Selecciona un registro...</option>`]),
-        ...opts.map(
-          (o) =>
-            `<option value="${escapeAttr(o.value)}"${defaultStr === o.value ? ' selected' : ''}>${escapeHtml(o.label)}</option>`,
-        ),
+        ...opts.map((o) => {
+          const isSelected = multiple ? multiDefaults.includes(o.value) : defaultStr === o.value;
+          return `<option value="${escapeAttr(o.value)}"${isSelected ? ' selected' : ''}>${escapeHtml(o.label)}</option>`;
+        }),
       ].join('');
       controlHtml = `<select id="${escapeAttr(inputId)}" name="${escapeAttr(name)}"${multiple ? ' multiple' : ''}${reqAttr}>${renderedOpts}</select>`;
       break;
@@ -690,6 +696,7 @@ export function renderFormPage(opts: {
     airtable,
     page.baseId,
     resolvedFields.map((r) => r.def),
+    principal,
   );
 
   const inputsHtml = resolvedFields
@@ -740,11 +747,19 @@ export function renderFormPage(opts: {
   });
 }
 
-function resolveDisplayFields(page: UiPageRecord, table: AirtableTable): AirtableFieldDefinition[] {
+function resolveDisplayFields(
+  page: UiPageRecord,
+  table: AirtableTable,
+  viewVisibleFields?: string[],
+): AirtableFieldDefinition[] {
   const fieldByName = new Map(table.fields.map((f) => [f.name, f]));
-  if (page.visibleFields && page.visibleFields.length > 0) {
+  const desired =
+    page.visibleFields && page.visibleFields.length > 0
+      ? page.visibleFields
+      : viewVisibleFields;
+  if (desired && desired.length > 0) {
     const selected: AirtableFieldDefinition[] = [];
-    for (const name of page.visibleFields) {
+    for (const name of desired) {
       const f = fieldByName.get(name);
       if (f) selected.push(f);
     }
@@ -753,19 +768,73 @@ function resolveDisplayFields(page: UiPageRecord, table: AirtableTable): Airtabl
   return table.fields;
 }
 
+function renderInlineEditPanel(opts: {
+  pageUrl: string;
+  rowId: string;
+  row: Record<string, unknown>;
+  editableFields: AirtableFieldDefinition[];
+  linkOptions: Map<string, LinkOption[]>;
+  csrfToken: string;
+}): string {
+  const { pageUrl, rowId, row, editableFields, linkOptions, csrfToken } = opts;
+  if (editableFields.length === 0) return '';
+  const safePrefix = `edit_${rowId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const inputsHtml = editableFields
+    .map((def) =>
+      renderFieldInput(
+        def,
+        {
+          name: def.name,
+          defaultValue: row[def.name],
+          required: false,
+        },
+        linkOptions,
+        safePrefix,
+      ),
+    )
+    .join('');
+
+  return `
+    <details style="display:inline-block;">
+      <summary class="btn btn-sm" style="list-style:none;">Editar</summary>
+      <form
+        class="card"
+        style="margin-top:8px;padding:12px;min-width:240px;"
+        hx-patch="${escapeAttr(`${pageUrl}/records/${encodeURIComponent(rowId)}`)}"
+        hx-target="#ui-region"
+        hx-swap="outerHTML"
+      >
+        <input type="hidden" name="_csrf" value="${escapeAttr(csrfToken)}" />
+        ${inputsHtml}
+        <button type="submit" class="btn btn-sm btn-primary">Guardar cambios</button>
+      </form>
+    </details>`;
+}
+
 function renderQuickCreatePanel(opts: {
   page: UiPageRecord;
   table: AirtableTable;
   airtable: AirtableEngine;
   csrfToken: string;
   pageUrl: string;
+  principal?: AuthPrincipal | null;
+  writableFieldNames?: string[];
 }): string {
-  const { page, table, airtable, csrfToken, pageUrl } = opts;
+  const { page, table, airtable, csrfToken, pageUrl, principal, writableFieldNames } = opts;
   if (!page.allowCreate || page.accessMode !== 'authenticated') {
     return '';
   }
-  const writable = table.fields.filter((f) => !isVirtualField(f.type));
-  const linkOptions = loadLinkOptionsMap(airtable, page.baseId, writable);
+  if (principal && !canPerform(principal, 'create', { baseId: page.baseId, table: page.tableSlug })) {
+    return '';
+  }
+  const allowedSet = writableFieldNames ? new Set(writableFieldNames) : null;
+  const writable = table.fields.filter(
+    (f) => !isVirtualField(f.type) && (!allowedSet || allowedSet.has(f.name)),
+  );
+  if (writable.length === 0) {
+    return '';
+  }
+  const linkOptions = loadLinkOptionsMap(airtable, page.baseId, writable, principal);
   const fieldsHtml = writable
     .map((def) => renderFieldInput(def, undefined, linkOptions, 'qc'))
     .join('');
@@ -796,12 +865,49 @@ export function renderViewFragment(opts: {
   searchQuery: string;
   csrfToken: string;
   basePath: string;
+  principal?: AuthPrincipal | null;
+  viewVisibleFields?: string[];
+  writableFieldNames?: string[];
+  airtable?: AirtableEngine;
 }): string {
-  const { page, table, rows, total, limit, offset, searchQuery, csrfToken, basePath } = opts;
+  const {
+    page,
+    table,
+    rows,
+    total,
+    limit,
+    offset,
+    searchQuery,
+    csrfToken,
+    basePath,
+    principal,
+    viewVisibleFields,
+    writableFieldNames,
+    airtable,
+  } = opts;
   const pageUrl = `${basePath}/${page.slug}`;
-  const displayFields = resolveDisplayFields(page, table);
+  const displayFields = resolveDisplayFields(page, table, viewVisibleFields);
   const fieldByName = new Map(table.fields.map((f) => [f.name, f]));
   const canMutate = page.accessMode === 'authenticated';
+  const canUpdateRow =
+    canMutate &&
+    page.allowUpdate &&
+    (!principal || canPerform(principal, 'update', { baseId: page.baseId, table: page.tableSlug }));
+  const canDeleteRow =
+    canMutate &&
+    page.allowDelete &&
+    (!principal || canPerform(principal, 'delete', { baseId: page.baseId, table: page.tableSlug }));
+
+  const allowedWritableSet = writableFieldNames ? new Set(writableFieldNames) : null;
+  const editableFields = canUpdateRow
+    ? table.fields.filter(
+        (f) => !isVirtualField(f.type) && (!allowedWritableSet || allowedWritableSet.has(f.name)),
+      )
+    : [];
+  const inlineLinkOptions =
+    canUpdateRow && airtable && editableFields.length > 0
+      ? loadLinkOptionsMap(airtable, page.baseId, editableFields, principal)
+      : new Map<string, LinkOption[]>();
 
   if (page.type === 'kanban') {
     const groupFieldName =
@@ -816,6 +922,8 @@ export function renderViewFragment(opts: {
       seenValues.add(val === null || val === undefined || val === '' ? 'Sin asignar' : String(val));
     }
     const columns = [...seenValues];
+    const canMoveKanban =
+      canUpdateRow && (!allowedWritableSet || allowedWritableSet.has(groupFieldName));
 
     const colHtml = columns
       .map((colVal) => {
@@ -839,7 +947,7 @@ export function renderViewFragment(opts: {
               .join('');
 
             const moveButtons =
-              canMutate && page.allowUpdate && configuredChoices.length > 0
+              canMoveKanban && configuredChoices.length > 0
                 ? configuredChoices
                     .filter((choice) => choice !== colVal)
                     .map((choice) => {
@@ -849,10 +957,9 @@ export function renderViewFragment(opts: {
                     .join('')
                 : '';
 
-            const deleteBtn =
-              canMutate && page.allowDelete
-                ? `<button type="button" class="btn btn-sm btn-danger" hx-delete="${escapeAttr(`${pageUrl}/records/${encodeURIComponent(rowId)}`)}" hx-vals="${escapeAttr(JSON.stringify({ _csrf: csrfToken }))}" hx-confirm="¿Eliminar este registro?" hx-target="#ui-region" hx-swap="outerHTML">Eliminar</button>`
-                : '';
+            const deleteBtn = canDeleteRow
+              ? `<button type="button" class="btn btn-sm btn-danger" hx-delete="${escapeAttr(`${pageUrl}/records/${encodeURIComponent(rowId)}`)}" hx-vals="${escapeAttr(JSON.stringify({ _csrf: csrfToken }))}" hx-confirm="¿Eliminar este registro?" hx-target="#ui-region" hx-swap="outerHTML">Eliminar</button>`
+              : '';
 
             return `
               <article class="kanban-card">
@@ -877,9 +984,7 @@ export function renderViewFragment(opts: {
     return `
       <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
         <div class="kanban-board">${colHtml}</div>
-        <div class="pager">
-          <span>Mostrando ${rows.length} de ${total} registros</span>
-        </div>
+        ${renderPager({ pageUrl, total, limit, offset, count: rows.length, searchQuery })}
       </div>`;
   }
 
@@ -895,10 +1000,21 @@ export function renderViewFragment(opts: {
               `<div style="margin-top:6px;font-size:0.86rem;"><span class="muted">${escapeHtml(f.name)}:</span> ${formatCellValue(f, row[f.name])}</div>`,
           )
           .join('');
-        const deleteBtn =
-          canMutate && page.allowDelete
-            ? `<div class="card-actions"><button type="button" class="btn btn-sm btn-danger" hx-delete="${escapeAttr(`${pageUrl}/records/${encodeURIComponent(rowId)}`)}" hx-vals="${escapeAttr(JSON.stringify({ _csrf: csrfToken }))}" hx-confirm="¿Eliminar este registro?" hx-target="#ui-region" hx-swap="outerHTML">Eliminar</button></div>`
-            : '';
+        const editPanel = canUpdateRow
+          ? renderInlineEditPanel({
+              pageUrl,
+              rowId,
+              row,
+              editableFields,
+              linkOptions: inlineLinkOptions,
+              csrfToken,
+            })
+          : '';
+        const deleteBtn = canDeleteRow
+          ? `<button type="button" class="btn btn-sm btn-danger" hx-delete="${escapeAttr(`${pageUrl}/records/${encodeURIComponent(rowId)}`)}" hx-vals="${escapeAttr(JSON.stringify({ _csrf: csrfToken }))}" hx-confirm="¿Eliminar este registro?" hx-target="#ui-region" hx-swap="outerHTML">Eliminar</button>`
+          : '';
+        const actionsBar =
+          editPanel || deleteBtn ? `<div class="card-actions">${editPanel}${deleteBtn}</div>` : '';
         return `
           <article class="list-item">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
@@ -906,7 +1022,7 @@ export function renderViewFragment(opts: {
               <span class="badge badge-soft">#${escapeHtml(rowId)}</span>
             </div>
             ${bodyFields}
-            ${deleteBtn}
+            ${actionsBar}
           </article>`;
       })
       .join('');
@@ -919,30 +1035,39 @@ export function renderViewFragment(opts: {
   }
 
   // Default: 'table'
-  const showDeleteCol = canMutate && page.allowDelete;
+  const showActionsCol = (canUpdateRow && editableFields.length > 0) || canDeleteRow;
   const headCols = [
     '<th>ID</th>',
     ...displayFields.map((f) => `<th>${escapeHtml(f.name)}</th>`),
-    ...(showDeleteCol ? ['<th>Acciones</th>'] : []),
+    ...(showActionsCol ? ['<th>Acciones</th>'] : []),
   ].join('');
 
   const bodyRows = rows
     .map((row) => {
       const rowId = String(row.id ?? '');
+      const editPanel = canUpdateRow
+        ? renderInlineEditPanel({
+            pageUrl,
+            rowId,
+            row,
+            editableFields,
+            linkOptions: inlineLinkOptions,
+            csrfToken,
+          })
+        : '';
+      const deleteBtn = canDeleteRow
+        ? `<button type="button" class="btn btn-sm btn-danger" hx-delete="${escapeAttr(`${pageUrl}/records/${encodeURIComponent(rowId)}`)}" hx-vals="${escapeAttr(JSON.stringify({ _csrf: csrfToken }))}" hx-confirm="¿Eliminar registro?" hx-target="#ui-region" hx-swap="outerHTML">Eliminar</button>`
+        : '';
       const cells = [
         `<td><code>#${escapeHtml(rowId)}</code></td>`,
         ...displayFields.map((f) => `<td>${formatCellValue(f, row[f.name])}</td>`),
-        ...(showDeleteCol
-          ? [
-              `<td><button type="button" class="btn btn-sm btn-danger" hx-delete="${escapeAttr(`${pageUrl}/records/${encodeURIComponent(rowId)}`)}" hx-vals="${escapeAttr(JSON.stringify({ _csrf: csrfToken }))}" hx-confirm="¿Eliminar registro?" hx-target="#ui-region" hx-swap="outerHTML">Eliminar</button></td>`,
-            ]
-          : []),
+        ...(showActionsCol ? [`<td><div style="display:flex;flex-wrap:wrap;gap:6px;align-items:flex-start;">${editPanel}${deleteBtn}</div></td>`] : []),
       ].join('');
       return `<tr>${cells}</tr>`;
     })
     .join('');
 
-  const totalCols = displayFields.length + 1 + (showDeleteCol ? 1 : 0);
+  const totalCols = displayFields.length + 1 + (showActionsCol ? 1 : 0);
 
   return `
     <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
@@ -1004,8 +1129,25 @@ export function renderViewPage(opts: {
   basePath: string;
   principal?: AuthPrincipal | null;
   logoutCsrfToken?: string;
+  viewVisibleFields?: string[];
+  writableFieldNames?: string[];
 }): string {
-  const { page, table, airtable, rows, total, limit, offset, searchQuery, csrfToken, basePath, principal, logoutCsrfToken } = opts;
+  const {
+    page,
+    table,
+    airtable,
+    rows,
+    total,
+    limit,
+    offset,
+    searchQuery,
+    csrfToken,
+    basePath,
+    principal,
+    logoutCsrfToken,
+    viewVisibleFields,
+    writableFieldNames,
+  } = opts;
   const pageUrl = `${basePath}/${page.slug}`;
   const fragment = renderViewFragment({
     page,
@@ -1017,6 +1159,10 @@ export function renderViewPage(opts: {
     searchQuery,
     csrfToken,
     basePath,
+    principal,
+    viewVisibleFields,
+    writableFieldNames,
+    airtable,
   });
 
   const liveAttr = page.liveSse ? ` hx-ext="sse" sse-connect="${escapeAttr(`${pageUrl}/events`)}"` : '';
@@ -1035,7 +1181,7 @@ export function renderViewPage(opts: {
         </div>
       </div>
 
-      ${renderQuickCreatePanel({ page, table, airtable, csrfToken, pageUrl })}
+      ${renderQuickCreatePanel({ page, table, airtable, csrfToken, pageUrl, principal, writableFieldNames })}
 
       <div class="toolbar">
         <div class="search-box">
