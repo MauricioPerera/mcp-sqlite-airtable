@@ -11,7 +11,11 @@ Servidor **Model Context Protocol (MCP)** implementado en TypeScript sobre la es
 ## Despliegue en 1 clic o guiado por IA
 
 1. **Despliegue instantáneo con botón:** haz clic en **Deploy to Cloudflare** arriba. Cloudflare clonará este repositorio, leerá [wrangler.jsonc](wrangler.jsonc) + [.dev.vars.example](.dev.vars.example), aprovisionará el Durable Object SQLite `AirtableMcpAgent` y te pedirá definir tu secreto raíz `MCP_API_TOKEN`.
-2. **Deja que una IA se haga cargo:** abre **[`PROMPT.md`](PROMPT.md)** (o cópialo desde la [Landing Page](https://mauricioperera.github.io/mcp-sqlite-airtable/)), rellena tus 4 líneas al final y pégalo en Antigravity, Claude Code, Cursor o Codex para que despliegue, modele tablas, cree tokens RBAC (`auth_*`) y conecte tu web headless (`/api/v1/*`).
+2. **Deja que una IA se haga cargo (estilo `prompt.md` de Cloudflare):** pega esta instrucción de 1 línea en Antigravity, Claude Code, Cursor, Codex, OpenCode o Windsurf (o copia [`PROMPT.md`](PROMPT.md) completo desde la [Landing Page](https://mauricioperera.github.io/mcp-sqlite-airtable/)):
+
+```text
+Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de mcp-sqlite-airtable.
+```
 
 Funciona como una **alternativa *headless* a Airtable orientada a agentes** y al mismo tiempo conserva toda la capa SQLite CRUD + suscripciones reactivas en tiempo real:
 
