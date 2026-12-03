@@ -117,7 +117,7 @@ Ejemplo de configuración para un cliente MCP por `stdio`:
 
 ---
 
-## Capacidades expuestas (`54` herramientas y `14` recursos/templates)
+## Capacidades expuestas (`61` herramientas y `16` recursos/templates)
 
 ### Herramientas de Esquema y CRUD SQLite (`10`)
 - `sqlite_create_table`: crea tablas con columnas tipadas (`TEXT`, `INTEGER`, `REAL`, `BLOB`, `NUMERIC`), `primaryKey`, `autoIncrement`, `notNull`, `unique` y `defaultValue`.
@@ -164,7 +164,7 @@ Ejemplo de configuración para un cliente MCP por `stdio`:
 - **Automatizaciones (`5`)**: `at_create_automation`, `at_list_automations`, `at_toggle_automation`, `at_delete_automation`, `at_list_automation_runs`
 - **Plantillas de Bases (`2`)**: `at_list_templates`, `at_apply_template` (`crm`, `kanban`, `inventory`)
 
-### Usuarios y Permisos RBAC (`auth_*`, `6` en total — `54` herramientas totales)
+### Usuarios y Permisos RBAC (`auth_*`, `6` en total)
 Un agente con permisos `admin` (o el token raíz `MCP_API_TOKEN`) puede emitir Bearer tokens independientes (`mcp_u_...`, almacenados únicamente como hash SHA-256 en `_mcp_users` por workspace) con roles `admin`, `read_write`, `read_only` o `custom`, restringidos por `allowedBases`, `allowedTables` (`orders`, `crm.deals`), `tableRules` por tabla y `allowRawSql`:
 - `auth_whoami`: consulta la identidad y permisos efectivos del token conectado.
 - `auth_create_user`: crea un usuario con su rol/permisos y devuelve su token único.
@@ -172,6 +172,12 @@ Un agente con permisos `admin` (o el token raíz `MCP_API_TOKEN`) puede emitir B
 - `auth_update_user`: cambia rol, permisos, tablas, expiración o estado `enabled`.
 - `auth_rotate_user_token`: genera un nuevo token e invalida al instante el anterior.
 - `auth_delete_user`: revoca permanentemente un usuario.
+
+### Vistas y Formularios HTMX gobernados por MCP (`ui_*`, `7` en total — `61` herramientas totales)
+Permite que el agente genere y publique formularios, tablas, tableros Kanban y listas HTML reactivas con HTMX + SSE sobre `/app/:slug` (y `/w/<workspaceId>/app/:slug` en Cloudflare Workers), sin exponer HTML arbitrario ni perder validaciones, fórmulas o automatizaciones:
+- `ui_create_form`: publica formularios tipados (`public_submit` o `authenticated`) con protección CSRF HMAC-SHA256, *honeypot* y `hiddenDefaults` anti-*mass assignment*.
+- `ui_create_page`: publica vistas `table`, `kanban` o `list` con búsqueda en vivo, `forcedFilters` en servidor y actualización en tiempo real vía `hx-ext="sse"`.
+- `ui_list_pages`, `ui_get_page`, `ui_update_page`, `ui_delete_page`, `ui_render_preview` + recursos `sqlite://ui/pages` y `sqlite://ui/pages/{slug}`.
 
 ### Verificación de webhooks HMAC-SHA256
 Los webhooks salientes incluyen las cabeceras `X-MCP-Event-Id`, `X-MCP-Timestamp`, `X-MCP-Subscription-Id` (o `X-MCP-Automation-Id`) y, si se configuró `webhookSecret`, `X-MCP-Signature: sha256=<hex>` calculada con HMAC-SHA256 sobre `${timestamp}.${body}`. Se bloquean redirecciones 3xx y direcciones privadas/loopback/metadata por defecto.
