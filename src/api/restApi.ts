@@ -12,6 +12,14 @@ import {
 } from '../types.js';
 import type { SqliteStoreCore } from '../db/sqliteStoreCore.js';
 import type { AirtableEngine } from '../airtable/airtableEngine.js';
+import {
+  assertImportBasePermissions,
+  BaseSnapshotImportModeSchema,
+  exportBaseSnapshot,
+  importBaseSnapshot,
+  parseBaseSnapshot,
+} from '../airtable/baseSnapshot.js';
+import type { UiStore } from '../ui/uiStore.js';
 import { TooManyStreamListenersError, type EventHub } from '../events/eventHub.js';
 import {
   assertPermission,
@@ -21,12 +29,14 @@ import {
 } from '../auth/authTypes.js';
 
 export const MAX_API_BODY_BYTES = 1_048_576;
+export const MAX_IMPORT_API_BODY_BYTES = 5_242_880;
 
 export interface RestApiDeps {
   store: SqliteStoreCore;
   airtable: AirtableEngine;
   hub: EventHub;
   principal: AuthPrincipal;
+  uiStore?: UiStore;
 }
 
 class ApiHttpError extends Error {
@@ -64,12 +74,13 @@ function mapErrorToResponse(err: unknown): Response {
   if (err instanceof URIError) {
     return apiJson({ ok: false, error: 'BadRequest', message: 'URL mal codificada.' }, 400);
   }
-  if (err instanceof ZodError) {
+  if (err instanceof ZodError || (err instanceof Error && err.name === 'ZodError' && 'issues' in err)) {
+    const issues = (err as { issues: Array<{ message: string }> }).issues;
     return apiJson(
       {
         ok: false,
         error: 'ValidationError',
-        message: err.issues.map((i) => i.message).join(' '),
+        message: issues.map((i) => i.message).join(' '),
       },
       400,
     );
@@ -257,12 +268,19 @@ export function parsePagination(url: URL): {
   return { limit, offset, expandLinks, visibleFields };
 }
 
-async function readApiJsonBody(request: Request): Promise<Record<string, unknown>> {
+async function readApiJsonBody(
+  request: Request,
+  maxBytes = MAX_API_BODY_BYTES,
+): Promise<Record<string, unknown>> {
   const contentLength = request.headers.get('content-length');
   if (contentLength) {
     const declared = Number(contentLength);
-    if (Number.isFinite(declared) && declared > MAX_API_BODY_BYTES) {
-      throw new ApiHttpError(413, 'El cuerpo excede 1 MB.', 'PayloadTooLarge');
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new ApiHttpError(
+        413,
+        `El cuerpo excede ${Math.round(maxBytes / 1024)} KB.`,
+        'PayloadTooLarge',
+      );
     }
   }
   let text = '';
@@ -276,9 +294,13 @@ async function readApiJsonBody(request: Request): Promise<Record<string, unknown
         if (done) break;
         if (value) {
           total += value.byteLength;
-          if (total > MAX_API_BODY_BYTES) {
+          if (total > maxBytes) {
             await reader.cancel().catch(() => {});
-            throw new ApiHttpError(413, 'El cuerpo excede 1 MB.', 'PayloadTooLarge');
+            throw new ApiHttpError(
+              413,
+              `El cuerpo excede ${Math.round(maxBytes / 1024)} KB.`,
+              'PayloadTooLarge',
+            );
           }
           chunks.push(value);
         }
@@ -378,6 +400,26 @@ function buildOpenApiSpec(origin: string, basePath = '/api/v1') {
       '/bases/{baseId}': {
         get: {
           summary: 'Esquema completo de base (tablas, vistas)',
+          parameters: [{ name: 'baseId', in: 'path', required: true, schema: { type: 'string' } }],
+        },
+      },
+      '/bases/{baseId}/export': {
+        get: {
+          summary: 'Exportar snapshot JSON completo de base (?includeData=true&includeViews=true&includeAutomations=true&includeComments=false&includeUiPages=false&tables=a,b&download=1)',
+          parameters: [
+            { name: 'baseId', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'includeData', in: 'query', required: false, schema: { type: 'boolean' } },
+            { name: 'includeViews', in: 'query', required: false, schema: { type: 'boolean' } },
+            { name: 'includeAutomations', in: 'query', required: false, schema: { type: 'boolean' } },
+            { name: 'includeComments', in: 'query', required: false, schema: { type: 'boolean' } },
+            { name: 'includeUiPages', in: 'query', required: false, schema: { type: 'boolean' } },
+            { name: 'tables', in: 'query', required: false, schema: { type: 'string' } },
+          ],
+        },
+      },
+      '/bases/{baseId}/import': {
+        post: {
+          summary: 'Importar o clonar snapshot BaseSnapshot v1.0 en la base destino (create_new, merge, replace, dryRun)',
           parameters: [{ name: 'baseId', in: 'path', required: true, schema: { type: 'string' } }],
         },
       },
@@ -749,6 +791,140 @@ export async function handleRestApiRequest(
             ? schema.automations
             : [],
         });
+      }
+
+      // GET /api/v1/bases/:baseId/export
+      if (method === 'GET' && segments.length === 3 && segments[2] === 'export') {
+        assertPermission(principal, 'read', { baseId });
+        const schema = airtable.getBaseSchema(baseId);
+        const rawTables = url.searchParams.get('tables')?.trim();
+        const selectedTables = rawTables
+          ? rawTables
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        for (const t of selectedTables ?? schema.tables.map((tbl) => tbl.slug)) {
+          assertPermission(principal, 'read', { baseId, table: t });
+        }
+        const parseBool = (param: string, fallback: boolean): boolean => {
+          const val = url.searchParams.get(param);
+          if (val === null) return fallback;
+          return val !== 'false' && val !== '0';
+        };
+        const includeData = parseBool('includeData', true);
+        const includeViews = parseBool('includeViews', true);
+        const includeAutomations = parseBool('includeAutomations', true);
+        const includeComments = parseBool('includeComments', false);
+        const includeUiPages = parseBool('includeUiPages', false);
+        const rawMax = Number(url.searchParams.get('maxRowsPerTable') ?? 10_000);
+        const maxRowsPerTable = Number.isFinite(rawMax) ? Math.trunc(rawMax) : 10_000;
+
+        if (includeAutomations) {
+          assertPermission(principal, 'automations', { baseId });
+        }
+
+        const exported = exportBaseSnapshot(
+          { airtable, uiStore: deps.uiStore },
+          {
+            baseId,
+            tables: selectedTables,
+            includeData,
+            includeViews,
+            includeAutomations,
+            includeComments,
+            includeUiPages,
+            maxRowsPerTable,
+          },
+        );
+
+        const download = url.searchParams.get('download') === '1' || url.searchParams.get('download') === 'true';
+        if (download) {
+          return new Response(JSON.stringify(exported.snapshot, null, 2), {
+            status: 200,
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'content-disposition': `attachment; filename="${baseId}-snapshot.json"`,
+              ...DEFAULT_API_HEADERS,
+            },
+          });
+        }
+        return apiJson(exported);
+      }
+
+      // POST /api/v1/bases/:baseId/import
+      if (method === 'POST' && segments.length === 3 && segments[2] === 'import') {
+        const body = await readApiJsonBody(request, MAX_IMPORT_API_BODY_BYTES);
+        const rawSnapshot =
+          Object.prototype.hasOwnProperty.call(body, 'snapshot')
+            ? body.snapshot
+            : body;
+        if (
+          typeof rawSnapshot !== 'string' &&
+          (typeof rawSnapshot !== 'object' || rawSnapshot === null || Array.isArray(rawSnapshot))
+        ) {
+          throw new ApiHttpError(
+            400,
+            'El cuerpo debe contener un objeto BaseSnapshot v1.0 válido en "snapshot" o en la raíz.',
+            'BadRequest',
+          );
+        }
+        const parsedSnapshot = parseBaseSnapshot(
+          rawSnapshot as string | Record<string, unknown>,
+        );
+        const mode = BaseSnapshotImportModeSchema.parse(
+          typeof body.mode === 'string'
+            ? body.mode
+            : (url.searchParams.get('mode') ?? 'create_new'),
+        );
+        const readBool = (key: string, fallback: boolean): boolean => {
+          if (typeof body[key] === 'boolean') return body[key] as boolean;
+          const q = url.searchParams.get(key);
+          if (q !== null) return q !== 'false' && q !== '0';
+          return fallback;
+        };
+        const includeData = readBool('includeData', true);
+        const includeViews = readBool('includeViews', true);
+        const includeAutomations = readBool('includeAutomations', true);
+        const includeComments = readBool('includeComments', true);
+        const includeUiPages = readBool('includeUiPages', false);
+        const dryRun = readBool('dryRun', false);
+        const targetBaseName =
+          typeof body.targetBaseName === 'string' ? body.targetBaseName : undefined;
+        const uiSlugPrefix =
+          typeof body.uiSlugPrefix === 'string' ? body.uiSlugPrefix : undefined;
+
+        assertImportBasePermissions(principal, { airtable }, parsedSnapshot, {
+          targetBaseId: baseId,
+          mode,
+          includeData,
+          includeViews,
+          includeAutomations,
+          includeComments,
+          includeUiPages,
+        });
+
+        const result = importBaseSnapshot(
+          {
+            airtable,
+            uiStore: deps.uiStore,
+            allowPrivateWebhooks: deps.hub.allowPrivateWebhooks,
+          },
+          {
+            snapshot: parsedSnapshot,
+            targetBaseId: baseId,
+            targetBaseName,
+            mode,
+            includeData,
+            includeViews,
+            includeAutomations,
+            includeComments,
+            includeUiPages,
+            uiSlugPrefix,
+            dryRun,
+          },
+        );
+        return apiJson(result, dryRun ? 200 : result.createdBase ? 201 : 200);
       }
 
       // GET /api/v1/bases/:baseId/search?q=...

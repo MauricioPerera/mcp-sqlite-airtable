@@ -157,9 +157,9 @@ describe('Vistas y Formularios HTMX gobernados por MCP (ui_* + /app/*)', () => {
     );
     cleanups.push(() => client.close());
 
-    // 1. Verificar 62 tools y 2 nuevos recursos UI
+    // 1. Verificar 64 tools y 2 nuevos recursos UI
     const toolsRes = await client.listTools();
-    expect(toolsRes.tools.length).toBe(62);
+    expect(toolsRes.tools.length).toBe(64);
     const resourcesRes = await client.listResources();
     expect(resourcesRes.resources.some((r) => r.uri === 'sqlite://ui/pages')).toBe(true);
 

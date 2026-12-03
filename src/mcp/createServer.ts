@@ -107,7 +107,10 @@ export function createSqliteMcpServer(
 
   // Capa Airtable Headless (si se provee AirtableEngine)
   if (options?.airtable) {
-    attachAirtableSurface(mcp, options.airtable, getPrincipal);
+    attachAirtableSurface(mcp, options.airtable, getPrincipal, {
+      uiStore: options.uiStore,
+      allowPrivateWebhooks: hub.allowPrivateWebhooks,
+    });
     if (options.uiStore) {
       attachUiSurface(mcp, options.uiStore, options.airtable, getPrincipal, hub);
     }

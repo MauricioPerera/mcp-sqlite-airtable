@@ -344,5 +344,53 @@ describe('API REST Headless + SSE (/api/v1) con RBAC', () => {
       { token: 'root-rest-secret' },
     );
     expect(crossExport.status).toBe(400);
+
+    // 8. Exportación e Importación completa de base vía REST (/api/v1/bases/:baseId/export y /import)
+    const openApiWithSnap = (await (
+      await apiFetch('/api/v1/openapi.json', { token: 'root-rest-secret' })
+    ).json()) as {
+      paths: Record<string, unknown>;
+    };
+    expect(openApiWithSnap.paths['/bases/{baseId}/export']).toBeDefined();
+    expect(openApiWithSnap.paths['/bases/{baseId}/import']).toBeDefined();
+
+    const baseExportRes = await apiFetch('/api/v1/bases/cms/export?includeComments=true&includeAutomations=false', {
+      token: 'root-rest-secret',
+    });
+    expect(baseExportRes.status).toBe(200);
+    const exportedBundle = (await baseExportRes.json()) as {
+      snapshot: Record<string, unknown>;
+      summary: { baseId: string; tableCount: number };
+    };
+    expect(exportedBundle.summary.baseId).toBe('cms');
+    expect(exportedBundle.summary.tableCount).toBeGreaterThanOrEqual(2);
+
+    // webToken read-only NO puede importar
+    const forbiddenImport = await apiFetch('/api/v1/bases/cms_rest_clone/import', {
+      method: 'POST',
+      token: webToken,
+      body: { snapshot: exportedBundle.snapshot },
+    });
+    expect(forbiddenImport.status).toBe(403);
+
+    // Admin ejecuta dryRun y luego importación real en cms_rest_clone
+    const dryImportRes = await apiFetch('/api/v1/bases/cms_rest_clone/import', {
+      method: 'POST',
+      token: 'root-rest-secret',
+      body: { snapshot: exportedBundle.snapshot, dryRun: true },
+    });
+    expect(dryImportRes.status).toBe(200);
+    expect(((await dryImportRes.json()) as { dryRun: boolean }).dryRun).toBe(true);
+    expect(airtable.getBase('cms_rest_clone')).toBeNull();
+
+    const realImportRes = await apiFetch('/api/v1/bases/cms_rest_clone/import', {
+      method: 'POST',
+      token: 'root-rest-secret',
+      body: { snapshot: exportedBundle.snapshot, targetBaseName: 'CMS Clon REST' },
+    });
+    expect(realImportRes.status).toBe(201);
+    const realImportJson = (await realImportRes.json()) as { createdBase: boolean; baseId: string };
+    expect(realImportJson.createdBase).toBe(true);
+    expect(realImportJson.baseId).toBe('cms_rest_clone');
   });
 });

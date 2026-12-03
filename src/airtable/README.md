@@ -2,7 +2,7 @@
 
 Capa semántica rica sobre `SqliteStoreCore` que modela bases lógicas aisladas, 19 tipos de campo, vistas guardadas, fórmulas seguras, comentarios, CSV y automatizaciones reactivas.
 
-## Archivos (`6`)
+## Archivos (`7`)
 
 | Archivo | Rol y exportaciones clave |
 |---|---|
@@ -11,4 +11,5 @@ Capa semántica rica sobre `SqliteStoreCore` que modela bases lógicas aisladas,
 | `fieldEngine.ts` | `isVirtualField`, `fieldTypeToSqliteType`, `validateAndSerializeFieldValue`, `validateAndSerializeRecord`, `hydrateRecords`, `serializeCsv`, `parseCsv`. Incluye validación calendario real para `date`, neutralización CWE-1236 de inyección CSV (`'`), e hidratación `link`/`lookup`/`rollup`/`formula`. |
 | `automationEngine.ts` | `AutomationEngine`, `resolveTemplateValue`. Persiste `_mcp_automations` y `_mcp_automation_runs` (poda a `1,000` ejecuciones/regla), evalúa triggers reactivos, interpola `{{after.*}}`/`{{before.*}}`/`{{event.*}}`, corta bucles con `maxDepth` (`1..20`) y encola webhooks vía `EventHub`. |
 | `templates.ts` | `BaseTemplateIdSchema`, `listBaseTemplates`, `applyBaseTemplate`: despliega esquemas completos para `crm`, `kanban` e `inventory`. |
-| `airtableEngine.ts` | `AirtableEngine`: administra `_mcp_bases`, `_mcp_tables` (`default` sin prefijo; otras bases `<baseId>__<slug>`), `_mcp_fields`, `_mcp_views`, `_mcp_comments`, índices únicos parciales determinísticos, cascadas de renombrado/borrado en vistas, fórmulas y `_mcp_ui_pages`, `deleteTable` / `findTableByPhysicalName` con protección de links entrantes, limpieza de enlaces colgantes en `deleteRecord`, `upsertRecord`, lotes, `searchRecords` (con pre-filtro RBAC `filterTable`), `getLinkTargetTables`, `exportTable` e `importRecords`. |
+| `baseSnapshot.ts` | `BaseSnapshotSchema` (`v1.0`), `exportBaseSnapshot`, `importBaseSnapshot`, `assertImportBasePermissions`, `sortTablesTopologically`: exportación/importación transaccional completa (esquema, enlaces/ciclos/auto-enlaces con remapeo de IDs, vistas, comentarios, UI HTMX y automatizaciones con secretos redactados). |
+| `airtableEngine.ts` | `AirtableEngine`: administra `_mcp_bases`, `_mcp_tables` (`default` sin prefijo; otras bases `<baseId>__<slug>`), `_mcp_fields`, `_mcp_views`, `_mcp_comments`, `withTransaction`, `withAutomationsSuppressed`, índices únicos parciales determinísticos, cascadas de renombrado/borrado en vistas, fórmulas y `_mcp_ui_pages`, `deleteTable` / `findTableByPhysicalName` con protección de links entrantes, limpieza de enlaces colgantes en `deleteRecord`, `upsertRecord`, lotes, `searchRecords` (con pre-filtro RBAC `filterTable`), `getLinkTargetTables`, `exportTable` e `importRecords`. |

@@ -104,6 +104,7 @@ export class AirtableEngine {
   private readonly driver: SqlDriver;
   public readonly automations: AutomationEngine;
   private readonly unsubscribeStoreEvent: () => void;
+  private automationSuppressionDepth = 0;
 
   constructor(
     private readonly store: SqliteStoreCore,
@@ -318,6 +319,26 @@ export class AirtableEngine {
       body: raw.body,
       createdAt: raw.created_at,
     };
+  }
+
+  /**
+   * Executes a multi-step Airtable operation atomically inside SQLite,
+   * deferring event and schema-change notifications until commit.
+   */
+  withTransaction<T>(fn: () => T): T {
+    return this.store.withTransaction(fn);
+  }
+
+  /**
+   * Temporarily suppresses reactive automation triggers (for bulk snapshot restores).
+   */
+  withAutomationsSuppressed<T>(fn: () => T): T {
+    this.automationSuppressionDepth++;
+    try {
+      return fn();
+    } finally {
+      this.automationSuppressionDepth--;
+    }
   }
 
   // =========================================================================
@@ -2187,13 +2208,15 @@ export class AirtableEngine {
       }
     }
 
-    // 2. Run matching reactive automations
-    this.automations.handleDbEvent(
-      baseId,
-      tableSlug,
-      event,
-      hydratedBefore,
-      hydratedAfter,
-    );
+    // 2. Run matching reactive automations (unless suppressed for bulk snapshot import)
+    if (this.automationSuppressionDepth === 0) {
+      this.automations.handleDbEvent(
+        baseId,
+        tableSlug,
+        event,
+        hydratedBefore,
+        hydratedAfter,
+      );
+    }
   }
 }
