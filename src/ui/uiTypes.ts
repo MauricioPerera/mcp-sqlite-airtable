@@ -14,7 +14,7 @@ import type { UiStore } from './uiStore.js';
 
 export const UI_PAGE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const UI_ACCENT_RE = /^#[0-9a-fA-F]{6}$/;
-export const UI_SAFE_REDIRECT_RE = /^(?:\/(?!\/)|https?:\/\/)/i;
+export const UI_SAFE_REDIRECT_RE = /^(?:\/(?![\/\\])|https?:\/\/)/i;
 
 export const UiPageTypeSchema = z.enum(['form', 'table', 'kanban', 'list']);
 export type UiPageType = z.infer<typeof UiPageTypeSchema>;
@@ -213,4 +213,5 @@ export interface UiRouterDeps {
   authStore: AuthStore;
   principal: AuthPrincipal | null;
   verifyRootToken?: (token: string) => Promise<boolean> | boolean;
+  getRootSecretFingerprint?: () => string | undefined;
 }

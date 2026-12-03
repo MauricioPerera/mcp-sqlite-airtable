@@ -246,7 +246,7 @@ function wrapDocument(opts: {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"400","swap":true},{"code":"403","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true}]}' />
+  <meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"400","swap":true},{"code":"403","swap":true},{"code":"404","swap":true},{"code":"422","swap":true},{"code":"429","swap":true},{"code":"[45]..","swap":false,"error":true}]}' />
   <title>${escapeHtml(opts.title)}</title>
   <script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/htmx-ext-sse@2.2.2/sse.js" defer></script>
@@ -875,7 +875,7 @@ export function renderViewFragment(opts: {
       .join('');
 
     return `
-      <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
+      <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
         <div class="kanban-board">${colHtml}</div>
         <div class="pager">
           <span>Mostrando ${rows.length} de ${total} registros</span>
@@ -912,17 +912,18 @@ export function renderViewFragment(opts: {
       .join('');
 
     return `
-      <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
+      <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
         ${rows.length === 0 ? '<div class="card"><p class="subtitle">Sin registros para mostrar.</p></div>' : `<div class="list-grid">${cardsHtml}</div>`}
         ${renderPager({ pageUrl, total, limit, offset, count: rows.length, searchQuery })}
       </div>`;
   }
 
   // Default: 'table'
+  const showDeleteCol = canMutate && page.allowDelete;
   const headCols = [
     '<th>ID</th>',
     ...displayFields.map((f) => `<th>${escapeHtml(f.name)}</th>`),
-    ...(canMutate && page.allowDelete ? ['<th>Acciones</th>'] : []),
+    ...(showDeleteCol ? ['<th>Acciones</th>'] : []),
   ].join('');
 
   const bodyRows = rows
@@ -931,7 +932,7 @@ export function renderViewFragment(opts: {
       const cells = [
         `<td><code>#${escapeHtml(rowId)}</code></td>`,
         ...displayFields.map((f) => `<td>${formatCellValue(f, row[f.name])}</td>`),
-        ...(canMutate && page.allowDelete
+        ...(showDeleteCol
           ? [
               `<td><button type="button" class="btn btn-sm btn-danger" hx-delete="${escapeAttr(`${pageUrl}/records/${encodeURIComponent(rowId)}`)}" hx-vals="${escapeAttr(JSON.stringify({ _csrf: csrfToken }))}" hx-confirm="¿Eliminar registro?" hx-target="#ui-region" hx-swap="outerHTML">Eliminar</button></td>`,
             ]
@@ -941,13 +942,15 @@ export function renderViewFragment(opts: {
     })
     .join('');
 
+  const totalCols = displayFields.length + 1 + (showDeleteCol ? 1 : 0);
+
   return `
-    <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
+    <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
       <div class="card">
         <div class="table-wrap">
           <table>
             <thead><tr>${headCols}</tr></thead>
-            <tbody>${bodyRows || `<tr><td colspan="${displayFields.length + 2}" class="muted">Sin registros para mostrar.</td></tr>`}</tbody>
+            <tbody>${bodyRows || `<tr><td colspan="${totalCols}" class="muted">Sin registros para mostrar.</td></tr>`}</tbody>
           </table>
         </div>
         ${renderPager({ pageUrl, total, limit, offset, count: rows.length, searchQuery })}
@@ -1059,6 +1062,8 @@ export function renderViewPage(opts: {
           Actualizar
         </button>
       </div>
+
+      <div id="ui-view-feedback" style="margin-bottom:12px;"></div>
 
       <div id="ui-live-shell"${liveAttr}>
         ${fragment}

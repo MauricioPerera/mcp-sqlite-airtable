@@ -1045,6 +1045,17 @@ export class AirtableEngine {
     };
   }
 
+  getLinkTargetTables(baseId: string, tableSlug: string): string[] {
+    const fields = this.listTableFields(baseId, tableSlug);
+    const targets = new Set<string>();
+    for (const f of fields) {
+      if (f.type === 'link' && f.options.targetTable) {
+        targets.add(f.options.targetTable);
+      }
+    }
+    return [...targets];
+  }
+
   private hydrateTableRows(
     baseId: string,
     tableSlug: string,
@@ -1342,16 +1353,17 @@ export class AirtableEngine {
   searchRecords(
     baseId: string,
     query: string,
-    options: { tableSlug?: string; limit?: number } = {},
+    options: { tableSlug?: string; limit?: number; filterTable?: (tableSlug: string) => boolean } = {},
   ): Array<{ table: string; row: Record<string, unknown> }> {
     const needle = query.trim().toLowerCase();
     if (!needle) {
       return [];
     }
     const maxResults = Math.min(Math.max(options.limit ?? 50, 1), 500);
-    const tables = options.tableSlug
+    const tables = (options.tableSlug
       ? [this.getTable(baseId, options.tableSlug)]
-      : this.listTables(baseId);
+      : this.listTables(baseId)
+    ).filter((t) => !options.filterTable || options.filterTable(t.slug));
 
     const matches: Array<{ table: string; row: Record<string, unknown> }> = [];
     const PAGE_SIZE = 500;

@@ -15,6 +15,7 @@ import {
   assertPermission,
   canPerform,
   canReadPhysicalTable,
+  hasUnrestrictedTableScope,
   ROOT_ADMIN_PRINCIPAL,
   type AuthPrincipal,
 } from '../auth/authTypes.js';
@@ -108,7 +109,7 @@ export function createSqliteMcpServer(
   if (options?.airtable) {
     attachAirtableSurface(mcp, options.airtable, getPrincipal);
     if (options.uiStore) {
-      attachUiSurface(mcp, options.uiStore, options.airtable, getPrincipal);
+      attachUiSurface(mcp, options.uiStore, options.airtable, getPrincipal, hub);
     }
   }
 
@@ -677,6 +678,11 @@ export function createSqliteMcpServer(
         assertPermission(p, 'read', { physicalTable: input.table });
       } else {
         assertPermission(p, 'events');
+        if (!hasUnrestrictedTableScope(p, ['events', 'read'])) {
+          throw new Error(
+            'Permiso denegado: solo un usuario con alcance global sobre todas las bases/tablas puede suscribirse con table="*". Especifica una tabla concreta.',
+          );
+        }
       }
       const validatedWebhookUrl = input.webhookUrl
         ? validateWebhookUrl(input.webhookUrl, {
@@ -806,10 +812,14 @@ export function createSqliteMcpServer(
       const visibleOccs = polled.occurrences.filter((occ) =>
         canReadPhysicalTable(p, occ.data.table),
       );
+      const safeCursor =
+        visibleOccs.length > 0
+          ? visibleOccs[visibleOccs.length - 1].cursor
+          : (input.cursor ?? encodeCursor(0));
       return jsonResult({
         events: visibleEvents as unknown as Array<Record<string, unknown>>,
         occurrences: visibleOccs as unknown as Array<Record<string, unknown>>,
-        cursor: polled.cursor,
+        cursor: safeCursor,
         hasMore: polled.hasMore,
         truncated: polled.truncated,
       });

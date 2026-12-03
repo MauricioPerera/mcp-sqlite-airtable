@@ -16,6 +16,7 @@ import {
 import {
   assertPermission,
   canPerform,
+  hasUnrestrictedTableScope,
   ROOT_ADMIN_PRINCIPAL,
   type AuthPrincipal,
 } from '../auth/authTypes.js';
@@ -30,6 +31,19 @@ function jsonResult<T extends Record<string, unknown>>(output: T) {
     ],
     structuredContent: output,
   };
+}
+
+function assertExpandLinksPermission(
+  airtable: AirtableEngine,
+  principal: AuthPrincipal,
+  baseId: string,
+  table: string,
+  expandLinks?: boolean,
+): void {
+  if (!expandLinks) return;
+  for (const targetTable of airtable.getLinkTargetTables(baseId, table)) {
+    assertPermission(principal, 'read', { baseId, table: targetTable });
+  }
 }
 
 export function attachAirtableSurface(
@@ -179,6 +193,7 @@ export function attachAirtableSurface(
       const view = airtable.getView(viewId);
       if (view) {
         assertPermission(p, 'read', { baseId: view.baseId, table: view.tableSlug });
+        assertExpandLinksPermission(airtable, p, view.baseId, view.tableSlug, true);
       } else {
         assertPermission(p, 'read');
       }
@@ -537,7 +552,9 @@ export function attachAirtableSurface(
       }),
     },
     async ({ baseId, table, data, expandLinks }) => {
-      assertPermission(getPrincipal(), 'create', { baseId, table });
+      const p = getPrincipal();
+      assertPermission(p, 'create', { baseId, table });
+      assertExpandLinksPermission(airtable, p, baseId, table, expandLinks);
       const res = airtable.createRecord(baseId, table, data, { expandLinks });
       return jsonResult({ row: res.row, eventId: res.event.eventId });
     },
@@ -567,7 +584,9 @@ export function attachAirtableSurface(
       }),
     },
     async ({ baseId, table, ...opts }) => {
-      assertPermission(getPrincipal(), 'read', { baseId, table });
+      const p = getPrincipal();
+      assertPermission(p, 'read', { baseId, table });
+      assertExpandLinksPermission(airtable, p, baseId, table, opts.expandLinks);
       return jsonResult(airtable.readRecords(baseId, table, opts));
     },
   );
@@ -589,7 +608,9 @@ export function attachAirtableSurface(
       }),
     },
     async ({ baseId, table, id, expandLinks }) => {
-      assertPermission(getPrincipal(), 'read', { baseId, table });
+      const p = getPrincipal();
+      assertPermission(p, 'read', { baseId, table });
+      assertExpandLinksPermission(airtable, p, baseId, table, expandLinks);
       const row = airtable.getRecord(baseId, table, id, { expandLinks });
       return jsonResult({ found: row !== null, row });
     },
@@ -613,7 +634,9 @@ export function attachAirtableSurface(
       }),
     },
     async ({ baseId, table, id, data, expandLinks }) => {
-      assertPermission(getPrincipal(), 'update', { baseId, table });
+      const p = getPrincipal();
+      assertPermission(p, 'update', { baseId, table });
+      assertExpandLinksPermission(airtable, p, baseId, table, expandLinks);
       const res = airtable.updateRecord(baseId, table, id, data, { expandLinks });
       return jsonResult({ row: res.row, eventId: res.event.eventId });
     },
@@ -743,9 +766,11 @@ export function attachAirtableSurface(
       } else {
         assertPermission(p, 'read', { baseId });
       }
-      const matches = airtable
-        .searchRecords(baseId, query, { tableSlug: table, limit })
-        .filter((m) => canPerform(p, 'read', { baseId, table: m.table }));
+      const matches = airtable.searchRecords(baseId, query, {
+        tableSlug: table,
+        limit,
+        filterTable: (t) => canPerform(p, 'read', { baseId, table: t }),
+      });
       return jsonResult({ matches });
     },
   );
@@ -773,11 +798,19 @@ export function attachAirtableSurface(
       const p = getPrincipal();
       if (viewId) {
         const view = airtable.getView(viewId);
-        if (view) {
-          assertPermission(p, 'read', { baseId: view.baseId, table: view.tableSlug });
+        if (!view) {
+          throw new Error(`La vista "${viewId}" no existe.`);
         }
+        if (view.baseId !== baseId || view.tableSlug !== table) {
+          throw new Error(
+            `La vista "${viewId}" pertenece a "${view.baseId}.${view.tableSlug}" y no a "${baseId}.${table}".`,
+          );
+        }
+        assertPermission(p, 'read', { baseId: view.baseId, table: view.tableSlug });
+        assertExpandLinksPermission(airtable, p, view.baseId, view.tableSlug, expandLinks);
       }
       assertPermission(p, 'read', { baseId, table });
+      assertExpandLinksPermission(airtable, p, baseId, table, expandLinks);
       return jsonResult(airtable.exportTable(baseId, table, format, { viewId, expandLinks }));
     },
   );
@@ -992,6 +1025,7 @@ export function attachAirtableSurface(
       const view = airtable.getView(viewId);
       if (view) {
         assertPermission(p, 'read', { baseId: view.baseId, table: view.tableSlug });
+        assertExpandLinksPermission(airtable, p, view.baseId, view.tableSlug, expandLinks);
       } else {
         assertPermission(p, 'read');
       }
@@ -1087,25 +1121,36 @@ export function attachAirtableSurface(
     async (input) => {
       const p = getPrincipal();
       assertPermission(p, 'automations', { baseId: input.baseId });
-      assertPermission(p, 'read', { baseId: input.baseId, table: input.trigger.table });
+      if (input.trigger.table === '*') {
+        if (!hasUnrestrictedTableScope(p, ['read', 'automations'], input.baseId)) {
+          throw new Error(
+            'Permiso denegado: trigger.table="*" requiere acceso sin restricciones de tableRules sobre todas las tablas de la base.',
+          );
+        }
+      } else {
+        assertPermission(p, 'read', { baseId: input.baseId, table: input.trigger.table });
+      }
       for (const act of input.actions) {
-        if (act.type === 'create_record') {
-          assertPermission(p, 'create', {
-            baseId: input.baseId,
-            table: act.table ?? input.trigger.table,
-          });
-        } else if (act.type === 'update_record') {
-          assertPermission(p, 'update', {
-            baseId: input.baseId,
-            table: act.table ?? input.trigger.table,
-          });
-        } else if (act.type === 'delete_record') {
-          assertPermission(p, 'delete', {
-            baseId: input.baseId,
-            table: act.table ?? input.trigger.table,
-          });
-        } else if (act.type === 'add_comment') {
-          assertPermission(p, 'create', { baseId: input.baseId, table: input.trigger.table });
+        if (act.type === 'webhook') continue;
+        const targetBase = act.baseId ?? input.baseId;
+        const targetTable = act.table ?? input.trigger.table;
+        if (targetBase !== input.baseId) {
+          assertPermission(p, 'automations', { baseId: targetBase });
+        }
+        const neededAction =
+          act.type === 'create_record' || act.type === 'add_comment'
+            ? 'create'
+            : act.type === 'update_record'
+              ? 'update'
+              : 'delete';
+        if (targetTable === '*') {
+          if (!hasUnrestrictedTableScope(p, [neededAction], targetBase)) {
+            throw new Error(
+              `Permiso denegado: acción sobre "*" en "${targetBase}" requiere acceso sin restricciones para "${neededAction}".`,
+            );
+          }
+        } else {
+          assertPermission(p, neededAction, { baseId: targetBase, table: targetTable });
         }
       }
       return jsonResult({

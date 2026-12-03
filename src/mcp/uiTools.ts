@@ -5,6 +5,7 @@ import type { AirtableEngine } from '../airtable/airtableEngine.js';
 import { assertPermission, canPerform, type AuthPrincipal } from '../auth/authTypes.js';
 import { renderFormPage, renderViewPage } from '../ui/htmxRenderer.js';
 import { createCsrfToken } from '../ui/htmxRouter.js';
+import type { EventHub } from '../events/eventHub.js';
 import type { UiStore } from '../ui/uiStore.js';
 import {
   CreateUiFormInputSchema,
@@ -29,6 +30,7 @@ export function attachUiSurface(
   uiStore: UiStore,
   airtable: AirtableEngine,
   getPrincipal: () => AuthPrincipal,
+  hub?: EventHub,
 ): void {
   mcp.registerResource(
     'ui-pages-catalog',
@@ -132,6 +134,7 @@ export function attachUiSurface(
       }
 
       const page = uiStore.createForm(input);
+      hub?.notifyResourcesListChanged();
       return jsonResult({
         page: page as unknown as Record<string, unknown>,
         path: `/app/${page.slug}`,
@@ -166,6 +169,15 @@ export function attachUiSurface(
         }
       }
 
+      if (input.visibleFields) {
+        const tableFieldNames = new Set(['id', ...table.fields.map((f) => f.name)]);
+        for (const vf of input.visibleFields) {
+          if (!tableFieldNames.has(vf)) {
+            throw new Error(`El campo visible "${vf}" no existe en "${input.baseId}.${input.table}".`);
+          }
+        }
+      }
+
       if (input.type === 'kanban') {
         const targetGroup =
           input.groupBy ?? table.fields.find((f) => f.type === 'single_select')?.name;
@@ -177,6 +189,7 @@ export function attachUiSurface(
       }
 
       const page = uiStore.createPage(input);
+      hub?.notifyResourcesListChanged();
       return jsonResult({
         page: page as unknown as Record<string, unknown>,
         path: `/app/${page.slug}`,
@@ -264,7 +277,53 @@ export function attachUiSurface(
         baseId: existing.baseId,
         table: existing.tableSlug,
       });
+
+      const table = airtable.getTable(existing.baseId, existing.tableSlug);
+      const fieldMap = new Map(table.fields.map((f) => [f.name, f]));
+
+      if (patch.fields) {
+        for (const cfg of patch.fields) {
+          const def = fieldMap.get(cfg.name);
+          if (!def) {
+            throw new Error(
+              `El campo "${cfg.name}" no existe en la tabla "${existing.baseId}.${existing.tableSlug}".`,
+            );
+          }
+          if (isVirtualField(def.type)) {
+            throw new Error(
+              `El campo computado "${cfg.name}" (${def.type}) no puede incluirse como entrada de formulario.`,
+            );
+          }
+        }
+      }
+
+      if (patch.viewId) {
+        const view = airtable.getView(patch.viewId);
+        if (!view || view.baseId !== existing.baseId || view.tableSlug !== existing.tableSlug) {
+          throw new Error(
+            `La vista "${patch.viewId}" no existe o no pertenece a "${existing.baseId}.${existing.tableSlug}".`,
+          );
+        }
+      }
+
+      if (patch.visibleFields) {
+        for (const vf of patch.visibleFields) {
+          if (vf !== 'id' && !fieldMap.has(vf)) {
+            throw new Error(
+              `El campo visible "${vf}" no existe en la tabla "${existing.baseId}.${existing.tableSlug}".`,
+            );
+          }
+        }
+      }
+
+      if (patch.groupBy && !fieldMap.has(patch.groupBy)) {
+        throw new Error(
+          `El campo groupBy "${patch.groupBy}" no existe en la tabla "${existing.baseId}.${existing.tableSlug}".`,
+        );
+      }
+
       const updated = uiStore.updatePage(existing.id, patch);
+      hub?.notifyResourceUpdated(`sqlite://ui/pages/${encodeURIComponent(updated.slug)}`);
       return jsonResult({
         page: updated as unknown as Record<string, unknown>,
       });
@@ -295,7 +354,11 @@ export function attachUiSurface(
         baseId: existing.baseId,
         table: existing.tableSlug,
       });
-      return jsonResult(uiStore.deletePage(existing.id));
+      const deleted = uiStore.deletePage(existing.id);
+      if (deleted.deleted) {
+        hub?.notifyResourcesListChanged();
+      }
+      return jsonResult(deleted);
     },
   );
 
@@ -329,15 +392,28 @@ export function attachUiSurface(
       if (page.type === 'form') {
         html = renderFormPage({ page, table, airtable, csrfToken, basePath: safeBasePath });
       } else {
+        const principal = getPrincipal();
         const view = page.viewId ? airtable.getView(page.viewId) : null;
         const filters = [...(view?.filters ?? []), ...page.forcedFilters];
         const sorts = page.sorts.length > 0 ? page.sorts : (view?.sorts ?? []);
+        const canExpand = airtable
+          .getLinkTargetTables(page.baseId, page.tableSlug)
+          .every((target) => canPerform(principal, 'read', { baseId: page.baseId, table: target }));
+        const visibleFields = page.visibleFields
+          ? [
+              ...new Set([
+                ...page.visibleFields,
+                ...(page.type === 'kanban' && page.groupBy ? [page.groupBy] : []),
+              ]),
+            ]
+          : view?.visibleFields;
         const readRes = airtable.readRecords(page.baseId, page.tableSlug, {
           filters,
           sorts,
+          visibleFields,
           limit: page.pageSize,
           offset: 0,
-          expandLinks: true,
+          expandLinks: canExpand,
         });
         html = renderViewPage({
           page,

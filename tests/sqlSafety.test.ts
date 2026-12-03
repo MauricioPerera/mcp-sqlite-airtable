@@ -4,6 +4,7 @@ import { SqliteStore } from '../src/db/sqliteStore.js';
 import {
   assertReadOnlySql,
   buildSqlWhere,
+  extractSqlReferencedTables,
   toPlainRow,
   validateIdentifier,
 } from '../src/db/sqlSafety.js';
@@ -158,5 +159,58 @@ describe('sqlSafety & NodeSqliteDriver hardening (EGM-B1, EGM-M1, EGM-M3)', () =
     } finally {
       store.close();
     }
+  });
+
+  it('extractSqlReferencedTables detecta comma-joins tras subconsulta e ignora TRIM/EXTRACT(... FROM col)', () => {
+    const tables1 = extractSqlReferencedTables('SELECT * FROM (SELECT 1 AS a) AS s, secret_payroll');
+    expect(tables1).toContain('secret_payroll');
+
+    const tables2 = extractSqlReferencedTables(
+      'SELECT * FROM ((SELECT id FROM orders)) AS o, audit_secrets',
+    );
+    expect(tables2).toContain('orders');
+    expect(tables2).toContain('audit_secrets');
+
+    const tables3 = extractSqlReferencedTables(
+      "SELECT TRIM('x' FROM title) AS cleaned FROM public_notes",
+    );
+    expect(tables3).toEqual(['public_notes']);
+    expect(tables3).not.toContain('title');
+
+    // Schema-qualified CTE shadowing (main.secret_tbl no debe ocultarse tras WITH secret_tbl AS (...))
+    const tables4 = extractSqlReferencedTables(
+      'WITH base2__payroll AS (SELECT 1) SELECT * FROM public_notes, main.base2__payroll',
+    );
+    expect(tables4).toContain('public_notes');
+    expect(tables4).toContain('base2__payroll');
+
+    // Table-valued function y INDEXED BY / NOT INDEXED seguidos de comma-join
+    const tables5 = extractSqlReferencedTables(
+      "SELECT * FROM json_each('[1]'), base2__payroll",
+    );
+    expect(tables5).toContain('base2__payroll');
+
+    const tables6 = extractSqlReferencedTables(
+      'SELECT * FROM public_notes NOT INDEXED, base2__payroll',
+    );
+    expect(tables6).toContain('public_notes');
+    expect(tables6).toContain('base2__payroll');
+
+    const tables7 = extractSqlReferencedTables(
+      'SELECT * FROM public_notes INDEXED BY idx_notes, base2__payroll',
+    );
+    expect(tables7).toContain('public_notes');
+    expect(tables7).toContain('base2__payroll');
+
+    // Comma-join después de JOIN ... ON / USING / CROSS JOIN y table-valued function en JOIN
+    const tables8 = extractSqlReferencedTables(
+      'SELECT * FROM orders JOIN customers ON orders.cid = customers.id, base2__payroll',
+    );
+    expect(tables8).toEqual(expect.arrayContaining(['orders', 'customers', 'base2__payroll']));
+
+    const tables9 = extractSqlReferencedTables(
+      "SELECT * FROM orders LEFT OUTER JOIN json_each('[1]') AS j USING (id), audit_secrets",
+    );
+    expect(tables9).toEqual(expect.arrayContaining(['orders', 'audit_secrets']));
   });
 });

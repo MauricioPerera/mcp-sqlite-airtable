@@ -17,7 +17,11 @@ Servidor **Model Context Protocol (MCP)** implementado en TypeScript sobre la es
 Lee y sigue las instrucciones de https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md para desplegar y configurar mi instancia de mcp-sqlite-airtable.
 ```
 
-Funciona como una **alternativa *headless* a Airtable orientada a agentes** y al mismo tiempo conserva toda la capa SQLite CRUD + suscripciones reactivas en tiempo real:
+---
+
+## Qué incluye este servidor
+
+Funciona como una **alternativa *headless* y web HTMX a Airtable orientada a agentes**, conservando toda la capa SQLite CRUD + suscripciones reactivas en tiempo real:
 
 1. **Bases lógicas y Esquema Rico (Airtable Headless)**:
    - Múltiples bases aisladas (`default`, `crm`, `ops`, etc.) dentro de la misma instancia SQLite.
@@ -143,7 +147,7 @@ Ejemplo de configuración para un cliente MCP por `stdio`:
 - `events_list_subscriptions`: lista suscripciones activas (o expiradas si `includeExpired: true`).
 - `events_poll`: consulta eventos históricos o pendientes desde un `cursor`.
 
-### Recursos y Templates MCP (`14`)
+### Recursos y Templates MCP (`16`)
 - `sqlite://tables`
 - `sqlite://tables/{table}`
 - `sqlite://tables/{table}/rows/{id}`
@@ -155,6 +159,7 @@ Ejemplo de configuración para un cliente MCP por `stdio`:
 - `sqlite://automations` y `sqlite://automations/{automationId}/runs`
 - `sqlite://bases/{baseId}/tables/{table}/rows/{rowId}/comments`
 - `sqlite://templates`
+- `sqlite://ui/pages` y `sqlite://ui/pages/{slug}`
 
 ### Herramientas Airtable Headless (`at_*`, `34` en total)
 - **Bases y Esquema (`8`)**: `at_create_base`, `at_list_bases`, `at_get_base_schema`, `at_delete_base`, `at_create_table`, `at_add_field`, `at_update_field`, `at_delete_field`
@@ -183,7 +188,7 @@ Permite que el agente genere y publique formularios, tablas, tableros Kanban y l
 ### Verificación de webhooks HMAC-SHA256
 Los webhooks salientes incluyen las cabeceras `X-MCP-Event-Id`, `X-MCP-Timestamp`, `X-MCP-Subscription-Id` (o `X-MCP-Automation-Id`) y, si se configuró `webhookSecret`, `X-MCP-Signature: sha256=<hex>` calculada con HMAC-SHA256 sobre `${timestamp}.${body}`. Se bloquean redirecciones 3xx y direcciones privadas/loopback/metadata por defecto.
 
-Para la especificación formal completa del sistema, consulta [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Para la especificación formal completa del sistema y el mapa de módulos en `src/`, consulta [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) y [src/README.md](src/README.md).
 
 ---
 
@@ -195,12 +200,12 @@ Además de MCP, el servidor (tanto Node.js local como Cloudflare Workers en `/ap
 - **Bases y registros Airtable Headless:**
   - `GET /api/v1/bases`, `GET /api/v1/bases/:baseId`, `GET /api/v1/bases/:baseId/search?q=...`
   - `GET|POST /api/v1/bases/:baseId/tables/:table/records` (soporta `?filter=col:op:val&sort=-col&limit=50&offset=0&fields=a,b&expandLinks=true`)
-  - `GET|PATCH|DELETE /api/v1/bases/:baseId/tables/:table/records/:id`
+  - `GET|PATCH|PUT|DELETE /api/v1/bases/:baseId/tables/:table/records/:id`
   - `POST /api/v1/bases/:baseId/tables/:table/upsert`
   - `GET /api/v1/bases/:baseId/tables/:table/export?format=json|csv`
   - `GET|POST /api/v1/bases/:baseId/tables/:table/records/:id/comments`
 - **Vistas guardadas:** `GET /api/v1/views`, `GET /api/v1/views/:viewId/records`
-- **Tablas SQLite físicas:** `GET /api/v1/tables`, `GET /api/v1/tables/:table`, `GET|POST /api/v1/tables/:table/records`, `GET|PATCH|DELETE /api/v1/tables/:table/records/:id`
+- **Tablas SQLite físicas:** `GET /api/v1/tables`, `GET /api/v1/tables/:table`, `GET|POST /api/v1/tables/:table/records`, `GET|PATCH|PUT|DELETE /api/v1/tables/:table/records/:id`
 - **Eventos e hilo SSE en vivo:** `GET /api/v1/events`, `GET /api/v1/events/stream?table=*&ops=create,update,delete`
 
 ```bash
@@ -223,6 +228,11 @@ El proyecto incluye un cliente reactivo ([src/client/eventLogClient.ts](src/clie
 | Flag / Env | Descripción |
 |---|---|
 | `--url <url>` / `MCP_URL` | Endpoint MCP destino (por defecto `http://127.0.0.1:3000/mcp`). |
+| `--mode <stream\|listen>` | Canal push: SSE `events/stream` (`stream`, por defecto) o `subscriptions/listen` (`listen`). |
+| `--table <nombre\|*>` | Tabla a observar o `*` para todas (por defecto `*`). |
+| `--ops <op1,op2>` | Operaciones a escuchar: `create`, `update`, `delete`. |
+| `--filter <col:op:val>` | Filtro por columna repetible (ej. `status:eq:paid`, `cancelled_at:is_null`). |
+| `--match-target <modo>` | Instantánea donde evaluar filtros en `update`: `any` (defecto), `after` o `before`. |
 | `--token <secreto>` / `MCP_API_TOKEN` | Token Bearer para conectarse a servidores o Workers protegidos. |
 | `--workspace <id>` / `MCP_WORKSPACE_ID` | Envía cabecera `X-Workspace-Id` al conectarse a Cloudflare Workers. |
 | `--changed-fields <c1,c2>` | En `update`, filtra por columnas específicas modificadas. |
@@ -248,12 +258,12 @@ npm run client -- --mode listen --table orders --filter status:eq:paid --match-t
 
 ---
 
-## Despliegue oficial en Cloudflare Workers (`agents` + `agents/mcp/server`)
+## Despliegue oficial en Cloudflare Workers (`agents` + `agents/mcp/server`) y VPS Linux
 
-El servidor soporta despliegue en el edge sobre **Cloudflare Workers + Durable Objects con SQLite integrado** mediante la clase `AirtableMcpAgent extends Agent` y `createMcpHandler` (`agents/mcp/server`), configurado con [cloudflare.config.ts](cloudflare.config.ts) y la CLI oficial `cf`. Consulta [docs/ARCHITECTURE.md#9-despliegue-dual-nodejs-local-y-cloudflare-workers](docs/ARCHITECTURE.md#9-despliegue-dual-nodejs-local-y-cloudflare-workers) para los detalles arquitectónicos.
+El servidor soporta despliegue en el edge sobre **Cloudflare Workers + Durable Objects con SQLite integrado** (`AirtableMcpAgent` y `createMcpHandler` en [cloudflare.config.ts](cloudflare.config.ts)) o como servicio persistente en **VPS Linux (`systemd` + proxy Nginx TLS)** sobre Node.js 24+. Consulta [docs/ARCHITECTURE.md#9-despliegue-triple-node-local-vps-linux-y-cloudflare-workers](docs/ARCHITECTURE.md#9-despliegue-triple-node-local-vps-linux-y-cloudflare-workers) para los detalles arquitectónicos.
 
 - **Aislamiento estricto por workspace:** cada workspace se enruta a su propia instancia `AirtableMcpAgent` (`getAgentByName`) mediante `/w/<workspaceId>/mcp` (y `/w/<workspaceId>/health`) o cabecera `X-Workspace-Id` en `/mcp`. El identificador debe cumplir `[A-Za-z0-9_-]{1,64}`; cualquier ruta `/w/...` o cabecera `X-Workspace-Id` inválida devuelve **`400 Bad Request`** (sin caer silenciosamente a `default`).
-- **Autenticación `fail-closed`:** todas las rutas excepto `OPTIONS` (incluidos `/health` y `/w/<id>/health`) exigen `Authorization: Bearer <MCP_API_TOKEN>` (comparación en tiempo constante con cabecera `WWW-Authenticate: Bearer` en `401`). Si `MCP_API_TOKEN` no está configurado, devuelve `503` salvo que `ALLOW_UNAUTHENTICATED_DEV="true"` esté explícitamente habilitado para desarrollo local.
+- **Autenticación `fail-closed` y UI web:** `/mcp`, `/health`, `/api/v1/*` y `/w/<workspaceId>/*` exigen `Authorization: Bearer <MCP_API_TOKEN | mcp_u_...>` (salvo `OPTIONS` o `ALLOW_UNAUTHENTICATED_DEV="true"`). Por su parte, las rutas `/app/*` y `/w/<workspaceId>/app/*` permiten páginas públicas (`public_read`, `public_submit`), formulario `/app/_login` (PBKDF2 / token) y sesión web por cookie `HttpOnly` `mcp_ui_session`, rechazando peticiones anónimas en vistas `authenticated` y respondiendo `503` si falta `MCP_API_TOKEN`. Si `MCP_API_TOKEN` no está configurado, solo corre con `ALLOW_UNAUTHENTICATED_DEV="true"` en desarrollo local.
 - **Variables soportadas en `Env` (`src/worker.ts`):**
   - `MCP_API_TOKEN`: secreto Bearer compartido (o configura `@cloudflare/workers-oauth-provider` para OAuth 2.1 multi-tenant).
   - `ALLOW_UNAUTHENTICATED_DEV`: `"true"` permite ejecutar sin `MCP_API_TOKEN` únicamente en desarrollo local.

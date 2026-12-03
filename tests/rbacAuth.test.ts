@@ -4,6 +4,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { NodeSqliteDriver } from '../src/db/nodeSqliteDriver.js';
 import { extractSqlReferencedTables } from '../src/db/sqlSafety.js';
 import { SqliteStore } from '../src/db/sqliteStore.js';
+import { AirtableEngine } from '../src/airtable/airtableEngine.js';
 import { EventHub } from '../src/events/eventHub.js';
 import { AuthStore, hashUserToken } from '../src/auth/authStore.js';
 import { USER_TOKEN_PREFIX } from '../src/auth/authTypes.js';
@@ -352,5 +353,209 @@ describe('RBAC: Usuarios, Roles, Tokens por Agente y Aislamiento por Tablas/Base
     expect(await rawStatusCall({ port: httpHandle.port, path: '/health', token: newReaderToken })).toBe(
       401,
     );
+  });
+
+  it('bloquea bypasses RBAC de auditoría EGM v2: allowedBases=[], custom admin scoped, expandLinks y automatizaciones cross-base + CSV injection', async () => {
+    const hub = new EventHub();
+    const store = new SqliteStore(
+      ':memory:',
+      (event) => hub.publishDbEvent(event, store.listSubscriptions()),
+      () => hub.notifyResourcesListChanged(),
+    );
+    const airtable = new AirtableEngine(store, hub);
+    const authStore = new AuthStore(store.getDriver());
+    const httpHandle = await startHttpServer({
+      store,
+      hub,
+      airtable,
+      authStore,
+      host: '127.0.0.1',
+      port: 0,
+      apiToken: 'egm-root',
+    });
+    cleanups.push(async () => {
+      await httpHandle.close();
+      store.close();
+    });
+
+    const rootTransport = new StreamableHTTPClientTransport(new URL(httpHandle.mcpUrl), {
+      requestInit: { headers: { Authorization: 'Bearer egm-root' } },
+    });
+    const rootClient = new Client({ name: 'root', version: '1.0.0' });
+    await rootClient.connect(rootTransport);
+    cleanups.push(() => rootClient.close());
+
+    // Setup dos bases: crm (customers + orders con link) y secret_base (vault)
+    await rootClient.callTool({ name: 'at_create_base', arguments: { id: 'secret_base', name: 'Vault' } });
+    await rootClient.callTool({
+      name: 'at_create_table',
+      arguments: {
+        baseId: 'secret_base',
+        slug: 'vault',
+        fields: [{ name: 'secret', type: 'text', required: true }],
+      },
+    });
+    await rootClient.callTool({
+      name: 'at_create_table',
+      arguments: {
+        slug: 'customers',
+        fields: [{ name: 'name', type: 'text', required: true }],
+      },
+    });
+    const custRec = await rootClient.callTool({
+      name: 'at_create_record',
+      arguments: { table: 'customers', data: { name: '=CMD("calc")' } },
+    });
+    const custId = String((custRec.structuredContent as { row: { id: unknown } }).row.id);
+
+    await rootClient.callTool({
+      name: 'at_create_table',
+      arguments: {
+        slug: 'orders',
+        fields: [
+          { name: 'code', type: 'text', required: true },
+          { name: 'customer', type: 'link', options: { targetTable: 'customers' } },
+        ],
+      },
+    });
+    await rootClient.callTool({
+      name: 'at_create_record',
+      arguments: { table: 'orders', data: { code: 'ORD-1', customer: custId } },
+    });
+
+    // 1. Export CSV neutraliza fórmulas peligrosas (CWE-1236)
+    const csvRes = await rootClient.callTool({
+      name: 'at_export_table',
+      arguments: { table: 'customers', format: 'csv' },
+    });
+    const csvContent = (csvRes.structuredContent as { content: string }).content;
+    expect(csvContent).toContain("'=CMD");
+
+    // 2. allowedBases: [] y allowedTables: [] deben fallar cerrado (denegar)
+    const denyAllRes = await rootClient.callTool({
+      name: 'auth_create_user',
+      arguments: {
+        name: 'empty-scope',
+        role: 'custom',
+        permissions: { actions: ['read'], allowedBases: [], allowedTables: [] },
+      },
+    });
+    const denyAllToken = (denyAllRes.structuredContent as { token: string }).token;
+    const denyAllClient = new Client({ name: 'empty', version: '1.0.0' });
+    await denyAllClient.connect(
+      new StreamableHTTPClientTransport(new URL(httpHandle.mcpUrl), {
+        requestInit: { headers: { Authorization: `Bearer ${denyAllToken}` } },
+      }),
+    );
+    cleanups.push(() => denyAllClient.close());
+    const emptyRead = await denyAllClient.callTool({
+      name: 'at_read_records',
+      arguments: { table: 'customers' },
+    });
+    expect(emptyRead.isError).toBe(true);
+
+    // 3. Usuario scoped con acción 'admin' NO puede llamar auth_* (gestión global de usuarios)
+    const scopedAdminRes = await rootClient.callTool({
+      name: 'auth_create_user',
+      arguments: {
+        name: 'scoped-admin',
+        role: 'custom',
+        permissions: {
+          actions: ['admin', 'read', 'automations'],
+          allowedBases: ['default'],
+          allowedTables: ['orders'],
+        },
+      },
+    });
+    const scopedAdminToken = (scopedAdminRes.structuredContent as { token: string }).token;
+    const scopedClient = new Client({ name: 'scoped-admin', version: '1.0.0' });
+    await scopedClient.connect(
+      new StreamableHTTPClientTransport(new URL(httpHandle.mcpUrl), {
+        requestInit: { headers: { Authorization: `Bearer ${scopedAdminToken}` } },
+      }),
+    );
+    cleanups.push(() => scopedClient.close());
+
+    const authEsc = await scopedClient.callTool({ name: 'auth_list_users', arguments: {} });
+    expect(authEsc.isError).toBe(true);
+
+    // 4. expandLinks=true bloqueado si no tiene permiso de lectura sobre la tabla enlazada (customers)
+    const okNoExpand = await scopedClient.callTool({
+      name: 'at_read_records',
+      arguments: { table: 'orders', expandLinks: false },
+    });
+    expect(okNoExpand.isError).toBeFalsy();
+
+    const denyExpand = await scopedClient.callTool({
+      name: 'at_read_records',
+      arguments: { table: 'orders', expandLinks: true },
+    });
+    expect(denyExpand.isError).toBe(true);
+
+    // 5. Automatización cross-base hacia secret_base.vault denegada
+    const denyAuto = await scopedClient.callTool({
+      name: 'at_create_automation',
+      arguments: {
+        baseId: 'default',
+        name: 'cross-base-exfil',
+        trigger: { table: 'orders', operations: ['create'] },
+        actions: [
+          {
+            type: 'create_record',
+            baseId: 'secret_base',
+            table: 'vault',
+            data: { secret: '{{after.code}}' },
+          },
+        ],
+      },
+    });
+    expect(denyAuto.isError).toBe(true);
+
+    // 6. Suscripción wildcard table='*' para usuario scoped debe denegarse (prevención de exfiltración por webhook)
+    const denyWildcardSub = await scopedClient.callTool({
+      name: 'events_subscribe',
+      arguments: { table: '*' },
+    });
+    expect(denyWildcardSub.isError).toBe(true);
+
+    // 7. Usuario con allowedTables=['*'] y tableRules restringiendo 'customers' NO puede crear automatización trigger.table='*'
+    const ruledUserRes = await rootClient.callTool({
+      name: 'auth_create_user',
+      arguments: {
+        name: 'ruled-auto',
+        role: 'custom',
+        permissions: {
+          actions: ['read', 'create', 'automations'],
+          allowedBases: ['default'],
+          allowedTables: ['*'],
+          tableRules: [{ table: 'customers', actions: ['events'] }],
+        },
+      },
+    });
+    const ruledToken = (ruledUserRes.structuredContent as { token: string }).token;
+    const ruledClient = new Client({ name: 'ruled', version: '1.0.0' });
+    await ruledClient.connect(
+      new StreamableHTTPClientTransport(new URL(httpHandle.mcpUrl), {
+        requestInit: { headers: { Authorization: `Bearer ${ruledToken}` } },
+      }),
+    );
+    cleanups.push(() => ruledClient.close());
+
+    const denyWildcardAuto = await ruledClient.callTool({
+      name: 'at_create_automation',
+      arguments: {
+        baseId: 'default',
+        name: 'wildcard-bypass',
+        trigger: { table: '*', operations: ['create'] },
+        actions: [
+          {
+            type: 'create_record',
+            table: 'orders',
+            data: { code: '{{after.name}}' },
+          },
+        ],
+      },
+    });
+    expect(denyWildcardAuto.isError).toBe(true);
   });
 });
