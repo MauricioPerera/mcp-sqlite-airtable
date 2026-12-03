@@ -16,6 +16,7 @@
     "src/api/**/*.ts",
     "src/auth/**/*.ts",
     "src/airtable/**/*.ts",
+    "src/ui/**/*.ts",
     "src/events/**/*.ts",
     "src/db/sqlDriver.ts",
     "src/db/durableObjectSqlDriver.ts",
@@ -25,6 +26,7 @@
     "src/mcp/createServer.ts",
     "src/mcp/eventsExtension.ts",
     "src/mcp/airtableTools.ts",
+    "src/mcp/uiTools.ts",
     "cloudflare.config.ts"
   ]
 }

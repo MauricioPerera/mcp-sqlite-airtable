@@ -8,6 +8,8 @@ import { SqliteStoreCore } from './db/sqliteStoreCore.js';
 import { EventHub } from './events/eventHub.js';
 import { AirtableEngine } from './airtable/airtableEngine.js';
 import { AuthStore } from './auth/authStore.js';
+import { UiStore } from './ui/uiStore.js';
+import { handleUiRequest } from './ui/htmxRouter.js';
 import { runWithPrincipal } from './auth/authContext.js';
 import {
   ROOT_ADMIN_PRINCIPAL,
@@ -174,6 +176,7 @@ export class AirtableMcpAgent extends Agent<Env> {
     hub: EventHub;
     airtable: AirtableEngine;
     authStore: AuthStore;
+    uiStore: UiStore;
     mcpHandler: ReturnType<typeof createMcpHandler>;
   };
 
@@ -206,6 +209,7 @@ export class AirtableMcpAgent extends Agent<Env> {
     );
     const airtable = new AirtableEngine(store, hub, logError);
     const authStore = new AuthStore(driver);
+    const uiStore = new UiStore(driver);
 
     const parsedOrigins = parseAllowedOrigins(this.env.ALLOWED_ORIGINS);
     const allowedOriginHostnames: string[] | '*' | undefined = parsedOrigins.wildcard
@@ -221,7 +225,7 @@ export class AirtableMcpAgent extends Agent<Env> {
       : undefined;
 
     const mcpHandler = createMcpHandler(
-      () => createSqliteMcpServer(store, hub, { airtable, authStore }),
+      () => createSqliteMcpServer(store, hub, { airtable, authStore, uiStore }),
       {
         route: '/mcp',
         legacy: 'stateless',
@@ -235,15 +239,16 @@ export class AirtableMcpAgent extends Agent<Env> {
 
     hub.addNotifier(mcpHandler.notify);
 
-    this.runtime = { store, hub, airtable, authStore, mcpHandler };
+    this.runtime = { store, hub, airtable, authStore, uiStore, mcpHandler };
     return this.runtime;
   }
 
   private async resolvePrincipal(
     request: Request,
     authStore: AuthStore,
+    allowAnonymous = false,
   ): Promise<
-    | { ok: true; principal: AuthPrincipal }
+    | { ok: true; principal: AuthPrincipal | null }
     | { ok: false; status: 401 | 503; response: Response }
   > {
     const corsHeaders = resolveCorsHeaders(request, this.env.ALLOWED_ORIGINS);
@@ -272,6 +277,9 @@ export class AirtableMcpAgent extends Agent<Env> {
     }
 
     if (this.env.MCP_API_TOKEN) {
+      if (allowAnonymous) {
+        return { ok: true, principal: null };
+      }
       return {
         ok: false,
         status: 401,
@@ -307,14 +315,28 @@ export class AirtableMcpAgent extends Agent<Env> {
   }
 
   override async onRequest(request: Request): Promise<Response> {
-    const { store, hub, airtable, authStore, mcpHandler } = this.ensureRuntime();
+    const { store, hub, airtable, authStore, uiStore, mcpHandler } = this.ensureRuntime();
     const url = new URL(request.url);
     const corsHeaders = resolveCorsHeaders(request, this.env.ALLOWED_ORIGINS);
+    const isUiRoute = url.pathname === '/app' || url.pathname.startsWith('/app/');
 
-    const auth = await this.resolvePrincipal(request, authStore);
+    const auth = await this.resolvePrincipal(request, authStore, isUiRoute);
     if (!auth.ok) {
       return auth.response;
     }
+
+    if (isUiRoute) {
+      const response = await handleUiRequest(request, {
+        uiStore,
+        store,
+        airtable,
+        hub,
+        principal: auth.principal,
+      });
+      return withCorsHeaders(response, corsHeaders);
+    }
+
+    const effectivePrincipal = auth.principal ?? ROOT_ADMIN_PRINCIPAL;
 
     if (url.pathname === '/health' && request.method === 'GET') {
       return withCorsHeaders(
@@ -338,13 +360,13 @@ export class AirtableMcpAgent extends Agent<Env> {
         store,
         airtable,
         hub,
-        principal: auth.principal,
+        principal: effectivePrincipal,
       });
       return withCorsHeaders(response, corsHeaders);
     }
 
     if (url.pathname === '/mcp') {
-      const response = await runWithPrincipal(auth.principal, () =>
+      const response = await runWithPrincipal(effectivePrincipal, () =>
         mcpHandler(request, this.env, this.ctx as unknown as ExecutionContext),
       );
       return withCorsHeaders(response, corsHeaders);
@@ -358,9 +380,11 @@ export class AirtableMcpAgent extends Agent<Env> {
             '/mcp',
             '/health',
             '/api/v1/openapi.json',
+            '/app',
             '/w/<workspaceId>/mcp',
             '/w/<workspaceId>/health',
             '/w/<workspaceId>/api/v1/openapi.json',
+            '/w/<workspaceId>/app',
           ],
         },
         { status: 404 },
@@ -371,24 +395,29 @@ export class AirtableMcpAgent extends Agent<Env> {
 }
 
 export type WorkspaceRouteResult =
-  | { ok: true; workspaceId: string; targetUrl: URL }
+  | { ok: true; workspaceId: string; targetUrl: URL; uiBasePath: string }
   | { ok: false; status: 400; error: string };
 
 export function resolveWorkspaceRoute(request: Request): WorkspaceRouteResult {
   const url = new URL(request.url);
   if (url.pathname.startsWith('/w/')) {
-    const match = /^\/w\/([^/]+)(\/(?:mcp|health|api\/v1(?:\/.*)?))$/.exec(url.pathname);
+    const match = /^\/w\/([^/]+)(\/(?:mcp|health|api\/v1(?:\/.*)?|app(?:\/.*)?))$/.exec(url.pathname);
     if (!match || !WORKSPACE_ID_RE.test(match[1])) {
       return {
         ok: false,
         status: 400,
         error:
-          'Invalid workspace route. Expected /w/<workspaceId>/mcp, /health, or /api/v1/... with 1-64 characters [A-Za-z0-9_-].',
+          'Invalid workspace route. Expected /w/<workspaceId>/mcp, /health, /api/v1/..., or /app/... with 1-64 characters [A-Za-z0-9_-].',
       };
     }
     const targetUrl = new URL(request.url);
     targetUrl.pathname = match[2];
-    return { ok: true, workspaceId: match[1], targetUrl };
+    return {
+      ok: true,
+      workspaceId: match[1],
+      targetUrl,
+      uiBasePath: `/w/${match[1]}/app`,
+    };
   }
 
   const rawHeader = request.headers.get('x-workspace-id');
@@ -402,10 +431,10 @@ export function resolveWorkspaceRoute(request: Request): WorkspaceRouteResult {
           'Invalid X-Workspace-Id header. Expected 1-64 characters matching [A-Za-z0-9_-].',
       };
     }
-    return { ok: true, workspaceId: trimmed, targetUrl: url };
+    return { ok: true, workspaceId: trimmed, targetUrl: url, uiBasePath: '/app' };
   }
 
-  return { ok: true, workspaceId: 'default', targetUrl: url };
+  return { ok: true, workspaceId: 'default', targetUrl: url, uiBasePath: '/app' };
 }
 
 export default {
@@ -440,6 +469,20 @@ export default {
       );
     }
 
+    const route = resolveWorkspaceRoute(request);
+    if (!route.ok) {
+      return withCorsHeaders(
+        Response.json(
+          { error: 'Bad Request', message: route.error },
+          { status: route.status },
+        ),
+        corsHeaders,
+      );
+    }
+
+    const isUiRoute =
+      route.targetUrl.pathname === '/app' || route.targetUrl.pathname.startsWith('/app/');
+
     if (rawToken) {
       const isRootMatch =
         hasRootSecret &&
@@ -457,7 +500,7 @@ export default {
           corsHeaders,
         );
       }
-    } else if (hasRootSecret) {
+    } else if (!isUiRoute && hasRootSecret) {
       return withCorsHeaders(
         Response.json(
           { error: 'Unauthorized', message: 'Valid Bearer token required.' },
@@ -470,26 +513,25 @@ export default {
       );
     }
 
-    const route = resolveWorkspaceRoute(request);
-    if (!route.ok) {
-      return withCorsHeaders(
-        Response.json(
-          { error: 'Bad Request', message: route.error },
-          { status: route.status },
-        ),
-        corsHeaders,
-      );
-    }
-
     const agent = await getAgentByName<Env, AirtableMcpAgent>(
       env.AIRTABLE_MCP,
       route.workspaceId,
     );
 
-    const forwarded =
+    const baseRequest =
       route.targetUrl.href === request.url
         ? request
         : new Request(route.targetUrl.toString(), request);
+
+    let forwarded = baseRequest;
+    if (isUiRoute || request.headers.has('x-ui-base-path')) {
+      const forwardHeaders = new Headers(baseRequest.headers);
+      forwardHeaders.delete('x-ui-base-path');
+      if (isUiRoute) {
+        forwardHeaders.set('x-ui-base-path', route.uiBasePath);
+      }
+      forwarded = new Request(baseRequest, { headers: forwardHeaders });
+    }
 
     const response = await agent.fetch(forwarded);
     return withCorsHeaders(response, corsHeaders);

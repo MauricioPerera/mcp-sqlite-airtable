@@ -12,20 +12,21 @@ import type { SqliteStore } from '../db/sqliteStore.js';
 import type { EventHub } from '../events/eventHub.js';
 import { AirtableEngine } from '../airtable/airtableEngine.js';
 import { AuthStore } from '../auth/authStore.js';
+import { UiStore } from '../ui/uiStore.js';
+import { handleUiRequest } from '../ui/htmxRouter.js';
 import { runWithPrincipal } from '../auth/authContext.js';
 import { ROOT_ADMIN_PRINCIPAL, type AuthPrincipal } from '../auth/authTypes.js';
 import {
   handleRestApiRequest,
   MAX_API_BODY_BYTES,
-  type RestApiDeps,
 } from '../api/restApi.js';
 import { createSqliteMcpServer } from './createServer.js';
 
-async function forwardNodeToRestApi(
+async function forwardNodeToWebHandler(
   req: IncomingMessage,
   res: ServerResponse,
   reqUrl: URL,
-  deps: RestApiDeps,
+  handler: (webReq: Request) => Promise<Response>,
 ): Promise<void> {
   const method = (req.method ?? 'GET').toUpperCase();
   let bodyBuffer: Buffer | undefined;
@@ -71,7 +72,7 @@ async function forwardNodeToRestApi(
       signal: abortController.signal,
     });
 
-    const webRes = await handleRestApiRequest(webReq, deps);
+    const webRes = await handler(webReq);
 
     webRes.headers.forEach((value, key) => {
       if (key.toLowerCase() === 'transfer-encoding') return;
@@ -122,6 +123,7 @@ export interface StartHttpServerOptions {
   hub: EventHub;
   airtable?: AirtableEngine;
   authStore?: AuthStore;
+  uiStore?: UiStore;
   host?: string;
   port?: number;
   allowedHosts?: string[];
@@ -212,9 +214,10 @@ export async function startHttpServer(
     options.airtable ??
     new AirtableEngine(options.store, options.hub, options.onError);
   const authStore = options.authStore ?? new AuthStore(options.store.getDriver());
+  const uiStore = options.uiStore ?? new UiStore(options.store.getDriver());
 
   const mcpHandler = createMcpHandler(
-    () => createSqliteMcpServer(options.store, options.hub, { airtable, authStore }),
+    () => createSqliteMcpServer(options.store, options.hub, { airtable, authStore, uiStore }),
     {
       bus: options.hub.bus,
       legacy: 'stateless',
@@ -287,6 +290,21 @@ export async function startHttpServer(
       return;
     }
 
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? host}`);
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: 'Bad Request',
+          message: 'Malformed request URL or Host header.',
+        }),
+      );
+      return;
+    }
+
+    const isUiRoute = reqUrl.pathname === '/app' || reqUrl.pathname.startsWith('/app/');
     const authHeader =
       typeof req.headers.authorization === 'string'
         ? req.headers.authorization
@@ -313,7 +331,7 @@ export async function startHttpServer(
         );
         return;
       }
-    } else if (options.apiToken) {
+    } else if (!isUiRoute && options.apiToken) {
       res.writeHead(401, {
         'content-type': 'application/json',
         'www-authenticate': 'Bearer',
@@ -325,23 +343,32 @@ export async function startHttpServer(
         }),
       );
       return;
-    } else {
+    } else if (!options.apiToken) {
       principal = ROOT_ADMIN_PRINCIPAL;
     }
 
-    let reqUrl: URL;
-    try {
-      reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? host}`);
-    } catch {
-      res.writeHead(400, { 'content-type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          error: 'Bad Request',
-          message: 'Malformed request URL or Host header.',
+    if (isUiRoute) {
+      void forwardNodeToWebHandler(req, res, reqUrl, (webReq) =>
+        handleUiRequest(webReq, {
+          uiStore,
+          store: options.store,
+          airtable,
+          hub: options.hub,
+          principal,
         }),
-      );
+      ).catch((err) => {
+        options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+        }
+        if (!res.writableEnded) {
+          res.end('Internal Server Error');
+        }
+      });
       return;
     }
+
+    const effectivePrincipal = principal ?? ROOT_ADMIN_PRINCIPAL;
 
     if (reqUrl.pathname === '/health' && req.method === 'GET') {
       const payload = {
@@ -360,12 +387,14 @@ export async function startHttpServer(
     }
 
     if (reqUrl.pathname === '/api/v1' || reqUrl.pathname.startsWith('/api/v1/')) {
-      void forwardNodeToRestApi(req, res, reqUrl, {
-        store: options.store,
-        airtable,
-        hub: options.hub,
-        principal,
-      }).catch((err) => {
+      void forwardNodeToWebHandler(req, res, reqUrl, (webReq) =>
+        handleRestApiRequest(webReq, {
+          store: options.store,
+          airtable,
+          hub: options.hub,
+          principal: effectivePrincipal,
+        }),
+      ).catch((err) => {
         options.onError?.(err instanceof Error ? err : new Error(String(err)));
         if (!res.headersSent) {
           res.writeHead(500, { 'content-type': 'application/json' });
@@ -378,7 +407,7 @@ export async function startHttpServer(
     }
 
     if (reqUrl.pathname === '/mcp') {
-      void runWithPrincipal(principal, () => nodeMcpHandler(req, res));
+      void runWithPrincipal(effectivePrincipal, () => nodeMcpHandler(req, res));
       return;
     }
 
@@ -386,7 +415,7 @@ export async function startHttpServer(
     res.end(
       JSON.stringify({
         error: 'Not Found',
-        endpoints: ['/mcp', '/health', '/api/v1/openapi.json'],
+        endpoints: ['/mcp', '/health', '/api/v1/openapi.json', '/app'],
       }),
     );
   });

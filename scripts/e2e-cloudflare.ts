@@ -241,11 +241,11 @@ async function main(): Promise<void> {
     });
 
     // 2. Handshake MCP 2026-07-28 & descubrimiento de herramientas/recursos
-    await runStep('2. Handshake MCP 2026-07-28 e inventario (54 tools, auth_whoami)', async () => {
+    await runStep('2. Handshake MCP 2026-07-28 e inventario (61 tools, auth_whoami)', async () => {
       client1 = await connectMcpClient(wsMcpUrl, token, 'cf-e2e-agent-1');
       const toolsRes = await client1.listTools();
       const resourcesRes = await client1.listResources();
-      assert.equal(toolsRes.tools.length, 54, `Esperadas 54 tools, recibidas ${toolsRes.tools.length}`);
+      assert.equal(toolsRes.tools.length, 61, `Esperadas 61 tools, recibidas ${toolsRes.tools.length}`);
       assert.ok(resourcesRes.resources.length >= 1, 'Debe listar recursos MCP');
       const whoami = (await callToolChecked(client1, 'auth_whoami', {})) as {
         principal: { isRootAdmin: boolean };

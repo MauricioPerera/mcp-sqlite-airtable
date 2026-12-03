@@ -6,6 +6,7 @@ import { SqliteStore } from './db/sqliteStore.js';
 import { EventHub } from './events/eventHub.js';
 import { AirtableEngine } from './airtable/airtableEngine.js';
 import { AuthStore } from './auth/authStore.js';
+import { UiStore } from './ui/uiStore.js';
 import { createSqliteMcpServer } from './mcp/createServer.js';
 import { startHttpServer } from './mcp/httpServer.js';
 
@@ -145,6 +146,7 @@ async function main(): Promise<void> {
 
   const airtable = new AirtableEngine(store, hub, logError);
   const authStore = new AuthStore(store.getDriver());
+  const uiStore = new UiStore(store.getDriver());
 
   if (config.transport === 'stdio') {
     const stdioHandle = serveStdio(
@@ -153,6 +155,7 @@ async function main(): Promise<void> {
           trackLiveServer: true,
           airtable,
           authStore,
+          uiStore,
         }),
       { onerror: logError },
     );
@@ -177,6 +180,7 @@ async function main(): Promise<void> {
     hub,
     airtable,
     authStore,
+    uiStore,
     host: config.host,
     port: config.port,
     allowedHosts: config.allowedHosts,

@@ -24,6 +24,8 @@ import { extractSqlReferencedTables, isPragmaTableListQuery } from '../db/sqlSaf
 import { attachAuthTools } from './authTools.js';
 import { attachEventsExtension } from './eventsExtension.js';
 import { attachAirtableSurface } from './airtableTools.js';
+import { attachUiSurface } from './uiTools.js';
+import type { UiStore } from '../ui/uiStore.js';
 import { validateWebhookUrl } from '../events/webhookDispatcher.js';
 
 function jsonResult<T extends Record<string, unknown>>(output: T) {
@@ -42,6 +44,7 @@ export interface CreateSqliteMcpServerOptions {
   trackLiveServer?: boolean;
   airtable?: AirtableEngine;
   authStore?: AuthStore;
+  uiStore?: UiStore;
   principal?: AuthPrincipal;
 }
 
@@ -104,6 +107,9 @@ export function createSqliteMcpServer(
   // Capa Airtable Headless (si se provee AirtableEngine)
   if (options?.airtable) {
     attachAirtableSurface(mcp, options.airtable, getPrincipal);
+    if (options.uiStore) {
+      attachUiSurface(mcp, options.uiStore, options.airtable, getPrincipal);
+    }
   }
 
   // =========================================================================
