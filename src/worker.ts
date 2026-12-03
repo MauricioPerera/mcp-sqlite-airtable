@@ -479,6 +479,7 @@ export class AirtableMcpAgent extends Agent<Env> {
         airtable,
         hub,
         principal: effectivePrincipal,
+        uiStore,
       });
       return withCorsHeaders(response, corsHeaders);
     }

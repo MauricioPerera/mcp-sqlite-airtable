@@ -416,6 +416,7 @@ export async function startHttpServer(
           airtable,
           hub: options.hub,
           principal: effectivePrincipal,
+          uiStore,
         }),
       ).catch((err) => {
         options.onError?.(err instanceof Error ? err : new Error(String(err)));

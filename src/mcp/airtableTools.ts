@@ -14,12 +14,21 @@ import {
   listBaseTemplates,
 } from '../airtable/templates.js';
 import {
+  assertImportBasePermissions,
+  BaseSnapshotImportModeSchema,
+  exportBaseSnapshot,
+  importBaseSnapshot,
+  MAX_SNAPSHOT_EXPORT_ROWS_PER_TABLE,
+  parseBaseSnapshot,
+} from '../airtable/baseSnapshot.js';
+import {
   assertPermission,
   canPerform,
   hasUnrestrictedTableScope,
   ROOT_ADMIN_PRINCIPAL,
   type AuthPrincipal,
 } from '../auth/authTypes.js';
+import type { UiStore } from '../ui/uiStore.js';
 
 function jsonResult<T extends Record<string, unknown>>(output: T) {
   return {
@@ -46,10 +55,16 @@ function assertExpandLinksPermission(
   }
 }
 
+export interface AttachAirtableSurfaceOptions {
+  uiStore?: UiStore;
+  allowPrivateWebhooks?: boolean;
+}
+
 export function attachAirtableSurface(
   mcp: McpServer,
   airtable: AirtableEngine,
   getPrincipal: () => AuthPrincipal = () => ROOT_ADMIN_PRINCIPAL,
+  surfaceOptions?: AttachAirtableSurfaceOptions,
 ): void {
   // =========================================================================
   // Recursos Airtable Headless (observables vía subscriptions/listen)
@@ -1366,6 +1381,131 @@ export function attachAirtableSurface(
         automations: res.automations as unknown as Array<Record<string, unknown>>,
         seededRecords: res.seededRecords,
       });
+    },
+  );
+
+  // =========================================================================
+  // Exportación e Importación Completa de Bases (Esquema + Datos)
+  // =========================================================================
+
+  mcp.registerTool(
+    'at_export_base',
+    {
+      title: 'Exportar Base Completa (Esquema + Datos)',
+      description:
+        'Exporta en formato BaseSnapshot v1.0 el esquema completo (tablas en orden topológico, 19 tipos, fórmulas, relaciones), vistas, automatizaciones (redactando secretos webhook), comentarios, páginas UI HTMX opcionales y datos.',
+      inputSchema: z.object({
+        baseId: z.string().min(1).default('default'),
+        tables: z.array(z.string().min(1)).optional(),
+        includeData: z.boolean().optional().default(true),
+        includeViews: z.boolean().optional().default(true),
+        includeAutomations: z.boolean().optional().default(true),
+        includeComments: z.boolean().optional().default(false),
+        includeUiPages: z.boolean().optional().default(false),
+        maxRowsPerTable: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_SNAPSHOT_EXPORT_ROWS_PER_TABLE)
+          .optional()
+          .default(MAX_SNAPSHOT_EXPORT_ROWS_PER_TABLE),
+      }),
+      outputSchema: z.object({
+        snapshot: z.record(z.string(), z.unknown()),
+        summary: z.record(z.string(), z.unknown()),
+      }),
+    },
+    async (input) => {
+      const p = getPrincipal();
+      assertPermission(p, 'read', { baseId: input.baseId });
+      const schema = airtable.getBaseSchema(input.baseId);
+      const targetTables = input.tables ?? schema.tables.map((t) => t.slug);
+      for (const table of targetTables) {
+        assertPermission(p, 'read', { baseId: input.baseId, table });
+      }
+      if (input.includeAutomations) {
+        assertPermission(p, 'automations', { baseId: input.baseId });
+      }
+      const res = exportBaseSnapshot(
+        { airtable, uiStore: surfaceOptions?.uiStore },
+        input,
+      );
+      return jsonResult({
+        snapshot: res.snapshot as unknown as Record<string, unknown>,
+        summary: res.summary as unknown as Record<string, unknown>,
+      });
+    },
+  );
+
+  mcp.registerTool(
+    'at_import_base',
+    {
+      title: 'Importar o Clonar Base Completa (Esquema + Datos)',
+      description:
+        'Restaura o clona un BaseSnapshot v1.0 dentro de SQLite de forma transaccional (create_new, merge o replace), remapeando IDs relacionales (incluyendo ciclos y auto-enlaces), vistas, comentarios, UI y automatizaciones sin disparar triggers históricos.',
+      inputSchema: z.object({
+        snapshot: z.union([z.string().min(2), z.record(z.string(), z.unknown())]),
+        targetBaseId: z.string().min(1).optional(),
+        targetBaseName: z.string().min(1).optional(),
+        mode: BaseSnapshotImportModeSchema.optional().default('create_new'),
+        includeData: z.boolean().optional().default(true),
+        includeViews: z.boolean().optional().default(true),
+        includeAutomations: z.boolean().optional().default(true),
+        includeComments: z.boolean().optional().default(true),
+        includeUiPages: z.boolean().optional().default(false),
+        uiSlugPrefix: z.string().max(32).optional(),
+        dryRun: z.boolean().optional().default(false),
+      }),
+      outputSchema: z.object({
+        dryRun: z.boolean(),
+        baseId: z.string(),
+        mode: BaseSnapshotImportModeSchema,
+        createdBase: z.boolean(),
+        tablesCreated: z.number(),
+        tablesMerged: z.number(),
+        fieldsAdded: z.number(),
+        viewsCreated: z.number(),
+        automationsCreated: z.number(),
+        uiPagesCreated: z.number(),
+        rowsImported: z.record(z.string(), z.number()),
+        totalRowsImported: z.number(),
+        commentsImported: z.number(),
+        warnings: z.array(z.string()),
+      }),
+    },
+    async (input) => {
+      const p = getPrincipal();
+      const parsed = parseBaseSnapshot(input.snapshot);
+      assertImportBasePermissions(p, { airtable }, parsed, {
+        targetBaseId: input.targetBaseId,
+        mode: input.mode,
+        includeData: input.includeData,
+        includeViews: input.includeViews,
+        includeAutomations: input.includeAutomations,
+        includeComments: input.includeComments,
+        includeUiPages: input.includeUiPages,
+      });
+      const result = importBaseSnapshot(
+        {
+          airtable,
+          uiStore: surfaceOptions?.uiStore,
+          allowPrivateWebhooks: surfaceOptions?.allowPrivateWebhooks,
+        },
+        {
+          snapshot: parsed,
+          targetBaseId: input.targetBaseId,
+          targetBaseName: input.targetBaseName,
+          mode: input.mode,
+          includeData: input.includeData,
+          includeViews: input.includeViews,
+          includeAutomations: input.includeAutomations,
+          includeComments: input.includeComments,
+          includeUiPages: input.includeUiPages,
+          uiSlugPrefix: input.uiSlugPrefix,
+          dryRun: input.dryRun,
+        },
+      );
+      return jsonResult(result as unknown as Record<string, unknown>);
     },
   );
 }
