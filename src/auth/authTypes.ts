@@ -66,6 +66,8 @@ export interface UserRecord {
 
 export interface AuthPrincipal {
   id: string;
+  /** Identifica una conexión OAuth, no el hardware ni la cuenta. */
+  deviceId?: string;
   name: string;
   role: UserRole;
   isRootAdmin: boolean;

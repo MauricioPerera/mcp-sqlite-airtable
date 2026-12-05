@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { SqlDriver } from '../db/sqlDriver.js';
 import type { AuthStore } from './authStore.js';
 import { ROOT_ADMIN_PRINCIPAL, type AuthPrincipal } from './authTypes.js';
@@ -141,12 +141,20 @@ export class OAuthStore {
         "user_id" TEXT,
         "secret_fp" TEXT,
         "expires_at" INTEGER NOT NULL,
-        "created_at" INTEGER NOT NULL
+        "created_at" INTEGER NOT NULL,
+        "device_id" TEXT
       );
 
       CREATE INDEX IF NOT EXISTS "_idx_mcp_oauth_tokens_user"
         ON "_mcp_oauth_tokens" ("user_id");
     `);
+    // Existing installations keep all tokens. Legacy refresh tokens acquire an ID on renewal.
+    this.driver.transaction(() => {
+      const columns = this.driver.all<{ name: string }>('PRAGMA table_info("_mcp_oauth_tokens")');
+      if (!columns.some(({ name }) => name === 'device_id')) {
+        this.driver.exec('ALTER TABLE "_mcp_oauth_tokens" ADD COLUMN "device_id" TEXT');
+      }
+    });
   }
 
   private pruneExpired(): void {
@@ -335,15 +343,17 @@ export class OAuthStore {
     principalType: 'root' | 'user';
     userId?: string;
     secretFp?: string;
+    deviceId?: string;
   }) {
     const now = nowSeconds();
+    const deviceId = params.deviceId ?? randomUUID();
     const accessToken = `${OAUTH_TOKEN_PREFIX}${randomBase64Url(32)}`;
     const refreshToken = `mcp_or_${randomBase64Url(32)}`;
 
     this.driver.run(
       `INSERT INTO "_mcp_oauth_tokens"
-       ("token_hash", "token_kind", "client_id", "resource", "scope", "principal_type", "user_id", "secret_fp", "expires_at", "created_at")
-       VALUES (?, 'access', ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ("token_hash", "token_kind", "client_id", "resource", "scope", "principal_type", "user_id", "secret_fp", "expires_at", "created_at", "device_id")
+       VALUES (?, 'access', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       sha256Hex(accessToken),
       params.clientId,
       params.resource,
@@ -353,12 +363,13 @@ export class OAuthStore {
       params.secretFp ?? null,
       now + ACCESS_TOKEN_TTL_SECONDS,
       now,
+      deviceId,
     );
 
     this.driver.run(
       `INSERT INTO "_mcp_oauth_tokens"
-       ("token_hash", "token_kind", "client_id", "resource", "scope", "principal_type", "user_id", "secret_fp", "expires_at", "created_at")
-       VALUES (?, 'refresh', ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ("token_hash", "token_kind", "client_id", "resource", "scope", "principal_type", "user_id", "secret_fp", "expires_at", "created_at", "device_id")
+       VALUES (?, 'refresh', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       sha256Hex(refreshToken),
       params.clientId,
       params.resource,
@@ -368,6 +379,7 @@ export class OAuthStore {
       params.secretFp ?? null,
       now + REFRESH_TOKEN_TTL_SECONDS,
       now,
+      deviceId,
     );
 
     return {
@@ -469,6 +481,7 @@ export class OAuthStore {
       user_id: string | null;
       secret_fp: string | null;
       expires_at: number;
+      device_id: string | null;
     }>(`SELECT * FROM "_mcp_oauth_tokens" WHERE "token_hash" = ?`, tokenHash);
 
     if (!row || row.token_kind !== 'refresh' || Number(row.expires_at) <= nowSeconds()) {
@@ -496,18 +509,24 @@ export class OAuthStore {
       return { ok: false as const, error: 'invalid_grant', description: 'Usuario revocado o expirado.' };
     }
 
-    this.driver.run(`DELETE FROM "_mcp_oauth_tokens" WHERE "token_hash" = ?`, tokenHash);
-    return {
-      ok: true as const,
-      tokens: this.issueTokenPair({
-        clientId: row.client_id,
-        resource: row.resource,
-        scope: row.scope,
-        principalType: row.principal_type,
-        userId: row.user_id ?? undefined,
-        secretFp: row.secret_fp ?? undefined,
-      }),
-    };
+    return this.driver.transaction(() => {
+      const { changes } = this.driver.run(`DELETE FROM "_mcp_oauth_tokens" WHERE "token_hash" = ?`, tokenHash);
+      if (changes !== 1) {
+        return { ok: false as const, error: 'invalid_grant', description: 'Refresh token ya utilizado.' };
+      }
+      return {
+        ok: true as const,
+        tokens: this.issueTokenPair({
+          clientId: row.client_id,
+          resource: row.resource,
+          scope: row.scope,
+          principalType: row.principal_type,
+          userId: row.user_id ?? undefined,
+          secretFp: row.secret_fp ?? undefined,
+          deviceId: row.device_id ?? undefined,
+        }),
+      };
+    });
   }
 
   authenticateAccessToken(
@@ -527,6 +546,7 @@ export class OAuthStore {
       user_id: string | null;
       secret_fp: string | null;
       expires_at: number;
+      device_id: string | null;
     }>(`SELECT * FROM "_mcp_oauth_tokens" WHERE "token_hash" = ?`, tokenHash);
 
     if (!row || row.token_kind !== 'access' || Number(row.expires_at) <= nowSeconds()) {
@@ -539,10 +559,11 @@ export class OAuthStore {
       if (expectedRootSecretFp && row.secret_fp !== expectedRootSecretFp) {
         return null;
       }
-      return ROOT_ADMIN_PRINCIPAL;
+      return row.device_id ? { ...ROOT_ADMIN_PRINCIPAL, deviceId: row.device_id } : ROOT_ADMIN_PRINCIPAL;
     }
     if (!row.user_id) return null;
-    return authStore.getPrincipalById(row.user_id);
+    const principal = authStore.getPrincipalById(row.user_id);
+    return principal && row.device_id ? { ...principal, deviceId: row.device_id } : principal;
   }
 
   revokeToken(rawToken: string, clientId?: string): void {
