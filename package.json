@@ -46,7 +46,8 @@
     "cf:dev:local": "node ./node_modules/wrangler/bin/cf-wrangler.js dev",
     "cf:setup": "tsx src/setup/cli.ts",
     "cf:e2e": "tsx scripts/e2e-cloudflare.ts",
-    "setup": "node dist/setup/cli.js"
+    "setup": "node dist/setup/cli.js",
+    "dot:token": "node scripts/dot-token.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "^2.4.0",
