@@ -9,6 +9,12 @@ import { SqliteStoreCore } from './db/sqliteStoreCore.js';
 import { EventHub } from './events/eventHub.js';
 import { AirtableEngine } from './airtable/airtableEngine.js';
 import { AuthStore } from './auth/authStore.js';
+import {
+  handleOAuthRequest,
+  isOAuthEndpointPath,
+  OAUTH_TOKEN_PREFIX,
+  OAuthStore,
+} from './auth/oauthServer.js';
 import { UiStore } from './ui/uiStore.js';
 import { handleUiRequest } from './ui/htmxRouter.js';
 import { runWithPrincipal } from './auth/authContext.js';
@@ -209,6 +215,7 @@ export class AirtableMcpAgent extends Agent<Env> {
     hub: EventHub;
     airtable: AirtableEngine;
     authStore: AuthStore;
+    oauthStore: OAuthStore;
     uiStore: UiStore;
     mcpHandler: ReturnType<typeof createMcpHandler>;
   };
@@ -242,6 +249,7 @@ export class AirtableMcpAgent extends Agent<Env> {
     );
     const airtable = new AirtableEngine(store, hub, logError);
     const authStore = new AuthStore(driver);
+    const oauthStore = new OAuthStore(driver);
     const uiStore = new UiStore(driver);
 
     const parsedOrigins = parseAllowedOrigins(this.env.ALLOWED_ORIGINS);
@@ -272,27 +280,37 @@ export class AirtableMcpAgent extends Agent<Env> {
 
     hub.addNotifier(mcpHandler.notify);
 
-    this.runtime = { store, hub, airtable, authStore, uiStore, mcpHandler };
+    this.runtime = { store, hub, airtable, authStore, oauthStore, uiStore, mcpHandler };
     return this.runtime;
   }
 
   private async resolvePrincipal(
     request: Request,
     authStore: AuthStore,
+    oauthStore: OAuthStore,
+    oauthPrefix: string,
     allowAnonymous = false,
   ): Promise<
     | { ok: true; principal: AuthPrincipal | null }
     | { ok: false; status: 401 | 503; response: Response }
   > {
+    const url = new URL(request.url);
     const corsHeaders = resolveCorsHeaders(request, this.env.ALLOWED_ORIGINS);
     const authHeader = request.headers.get('authorization');
     const rawToken = extractBearerToken(authHeader);
+    const rootSecretFp = this.env.MCP_API_TOKEN
+      ? createHash('sha256').update(this.env.MCP_API_TOKEN, 'utf8').digest('hex')
+      : undefined;
+    const expectedResource = `${url.origin}${oauthPrefix}/mcp`;
+    const bearerChallenge = `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource${oauthPrefix}/mcp"`;
 
     if (rawToken) {
       if (this.env.MCP_API_TOKEN && (await verifyBearerToken(authHeader, this.env.MCP_API_TOKEN))) {
         return { ok: true, principal: ROOT_ADMIN_PRINCIPAL };
       }
-      const userPrincipal = authStore.authenticateToken(rawToken);
+      const userPrincipal = rawToken.startsWith(OAUTH_TOKEN_PREFIX)
+        ? oauthStore.authenticateAccessToken(rawToken, authStore, rootSecretFp, expectedResource)
+        : authStore.authenticateToken(rawToken);
       if (userPrincipal) {
         return { ok: true, principal: userPrincipal };
       }
@@ -302,7 +320,7 @@ export class AirtableMcpAgent extends Agent<Env> {
         response: withCorsHeaders(
           Response.json(
             { error: 'Unauthorized', message: 'Valid Bearer token required.' },
-            { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } },
+            { status: 401, headers: { 'WWW-Authenticate': bearerChallenge } },
           ),
           corsHeaders,
         ),
@@ -319,7 +337,7 @@ export class AirtableMcpAgent extends Agent<Env> {
         response: withCorsHeaders(
           Response.json(
             { error: 'Unauthorized', message: 'Valid Bearer token required.' },
-            { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } },
+            { status: 401, headers: { 'WWW-Authenticate': bearerChallenge } },
           ),
           corsHeaders,
         ),
@@ -360,9 +378,12 @@ export class AirtableMcpAgent extends Agent<Env> {
     }
 
     const url = new URL(request.url);
+    const isOAuthRoute = isOAuthEndpointPath(url.pathname);
     const isUiRoute = url.pathname === '/app' || url.pathname.startsWith('/app/');
+    const rawOAuthPrefix = request.headers.get('x-oauth-prefix')?.trim() ?? '';
+    const oauthPrefix = /^\/w\/[A-Za-z0-9_-]{1,64}$/.test(rawOAuthPrefix) ? rawOAuthPrefix : '';
 
-    if (!this.runtime) {
+    if (!this.runtime && !isOAuthRoute) {
       const authHeader = request.headers.get('authorization');
       const rawBearer = extractBearerToken(authHeader);
       if (isUiRoute && !rawBearer) {
@@ -389,23 +410,30 @@ export class AirtableMcpAgent extends Agent<Env> {
         } catch {
           // Fallback to runtime initialization if mock storage differs
         }
-      } else if (rawBearer && rawBearer.startsWith(USER_TOKEN_PREFIX)) {
+      } else if (
+        rawBearer &&
+        (rawBearer.startsWith(USER_TOKEN_PREFIX) || rawBearer.startsWith(OAUTH_TOKEN_PREFIX))
+      ) {
         const isRootSecret =
           Boolean(this.env.MCP_API_TOKEN) &&
           (await verifyBearerToken(authHeader, this.env.MCP_API_TOKEN!));
         if (!isRootSecret) {
+          const checkTable = rawBearer.startsWith(OAUTH_TOKEN_PREFIX)
+            ? '_mcp_oauth_tokens'
+            : '_mcp_users';
           try {
             const storage = this.ctx.storage as unknown as DurableObjectStorageLike;
             const rows = storage.sql
               .exec<{ name: string }>(
-                `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '_mcp_users'`,
+                `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '${checkTable}'`,
               )
               .toArray();
             if (rows.length === 0) {
+              const bearerChallenge = `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource${oauthPrefix}/mcp"`;
               return withCorsHeaders(
                 Response.json(
                   { error: 'Unauthorized', message: 'Valid Bearer token required.' },
-                  { status: 401, headers: { 'WWW-Authenticate': 'Bearer' } },
+                  { status: 401, headers: { 'WWW-Authenticate': bearerChallenge } },
                 ),
                 corsHeaders,
               );
@@ -417,9 +445,28 @@ export class AirtableMcpAgent extends Agent<Env> {
       }
     }
 
-    const { store, hub, airtable, authStore, uiStore, mcpHandler } = this.ensureRuntime();
+    const { store, hub, airtable, authStore, oauthStore, uiStore, mcpHandler } = this.ensureRuntime();
 
-    const auth = await this.resolvePrincipal(request, authStore, isUiRoute);
+    if (isOAuthRoute) {
+      const rootSecretFp = this.env.MCP_API_TOKEN
+        ? createHash('sha256').update(this.env.MCP_API_TOKEN, 'utf8').digest('hex')
+        : undefined;
+      const oauthRes = await handleOAuthRequest(request, {
+        oauthStore,
+        authStore,
+        origin: url.origin,
+        workspacePrefix: oauthPrefix,
+        verifyRootToken: (token) =>
+          Boolean(this.env.MCP_API_TOKEN) &&
+          verifyBearerToken(`Bearer ${token}`, this.env.MCP_API_TOKEN!),
+        getRootSecretFingerprint: () => rootSecretFp,
+      });
+      if (oauthRes) {
+        return withCorsHeaders(oauthRes, corsHeaders);
+      }
+    }
+
+    const auth = await this.resolvePrincipal(request, authStore, oauthStore, oauthPrefix, isUiRoute);
     if (!auth.ok) {
       return auth.response;
     }
@@ -514,19 +561,56 @@ export class AirtableMcpAgent extends Agent<Env> {
 }
 
 export type WorkspaceRouteResult =
-  | { ok: true; workspaceId: string; targetUrl: URL; uiBasePath: string; apiBasePath: string }
+  | {
+      ok: true;
+      workspaceId: string;
+      targetUrl: URL;
+      uiBasePath: string;
+      apiBasePath: string;
+      oauthPrefix?: string;
+    }
   | { ok: false; status: 400; error: string };
 
 export function resolveWorkspaceRoute(request: Request): WorkspaceRouteResult {
   const url = new URL(request.url);
+
+  // RFC 9728 / RFC 8414 workspace-scoped well-known paths:
+  // /.well-known/oauth-protected-resource/w/<ws>/mcp or /.well-known/oauth-authorization-server/w/<ws>
+  const wkMatch =
+    /^(\/\.well-known\/oauth-(?:protected-resource|authorization-server))\/w\/([^/]+)(\/.*)?$/.exec(
+      url.pathname,
+    );
+  if (wkMatch) {
+    if (!WORKSPACE_ID_RE.test(wkMatch[2])) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Invalid workspaceId in OAuth well-known metadata route.',
+      };
+    }
+    const targetUrl = new URL(request.url);
+    targetUrl.pathname = `${wkMatch[1]}${wkMatch[3] ?? ''}`;
+    return {
+      ok: true,
+      workspaceId: wkMatch[2],
+      targetUrl,
+      uiBasePath: `/w/${wkMatch[2]}/app`,
+      apiBasePath: `/w/${wkMatch[2]}/api/v1`,
+      oauthPrefix: `/w/${wkMatch[2]}`,
+    };
+  }
+
   if (url.pathname.startsWith('/w/')) {
-    const match = /^\/w\/([^/]+)(\/(?:mcp|health|api\/v1(?:\/.*)?|app(?:\/.*)?))$/.exec(url.pathname);
+    const match =
+      /^\/w\/([^/]+)(\/(?:mcp|health|api\/v1(?:\/.*)?|app(?:\/.*)?|oauth\/.*|\.well-known\/oauth-(?:protected-resource|authorization-server)(?:\/.*)?))$/.exec(
+        url.pathname,
+      );
     if (!match || !WORKSPACE_ID_RE.test(match[1])) {
       return {
         ok: false,
         status: 400,
         error:
-          'Invalid workspace route. Expected /w/<workspaceId>/mcp, /health, /api/v1/..., or /app/... with 1-64 characters [A-Za-z0-9_-].',
+          'Invalid workspace route. Expected /w/<workspaceId>/mcp, /health, /api/v1/..., /app/..., or /oauth/... with 1-64 characters [A-Za-z0-9_-].',
       };
     }
     const targetUrl = new URL(request.url);
@@ -537,6 +621,7 @@ export function resolveWorkspaceRoute(request: Request): WorkspaceRouteResult {
       targetUrl,
       uiBasePath: `/w/${match[1]}/app`,
       apiBasePath: `/w/${match[1]}/api/v1`,
+      oauthPrefix: `/w/${match[1]}`,
     };
   }
 
@@ -565,10 +650,18 @@ export function resolveWorkspaceRoute(request: Request): WorkspaceRouteResult {
       targetUrl: url,
       uiBasePath: '/app',
       apiBasePath: '/api/v1',
+      oauthPrefix: '',
     };
   }
 
-  return { ok: true, workspaceId: 'default', targetUrl: url, uiBasePath: '/app', apiBasePath: '/api/v1' };
+  return {
+    ok: true,
+    workspaceId: 'default',
+    targetUrl: url,
+    uiBasePath: '/app',
+    apiBasePath: '/api/v1',
+    oauthPrefix: '',
+  };
 }
 
 export default {
@@ -625,31 +718,36 @@ export default {
 
     const isUiRoute =
       route.targetUrl.pathname === '/app' || route.targetUrl.pathname.startsWith('/app/');
+    const isOAuthRoute = isOAuthEndpointPath(route.targetUrl.pathname);
+    const oauthPrefix = route.oauthPrefix ?? '';
+    const edgeOrigin = new URL(request.url).origin;
+    const edgeChallenge = `Bearer resource_metadata="${edgeOrigin}/.well-known/oauth-protected-resource${oauthPrefix}/mcp"`;
 
     if (rawToken) {
       const isRootMatch =
         hasRootSecret &&
         (await verifyBearerToken(request.headers.get('authorization'), env.MCP_API_TOKEN!));
-      const isUserScopedToken = rawToken.startsWith(USER_TOKEN_PREFIX);
-      if (!isRootMatch && !isUserScopedToken) {
+      const isUserOrOAuthToken =
+        rawToken.startsWith(USER_TOKEN_PREFIX) || rawToken.startsWith(OAUTH_TOKEN_PREFIX);
+      if (!isRootMatch && !isUserOrOAuthToken) {
         return withCorsHeaders(
           Response.json(
             { error: 'Unauthorized', message: 'Valid Bearer token required.' },
             {
               status: 401,
-              headers: { 'WWW-Authenticate': 'Bearer' },
+              headers: { 'WWW-Authenticate': edgeChallenge },
             },
           ),
           corsHeaders,
         );
       }
-    } else if (!isUiRoute && hasRootSecret) {
+    } else if (!isUiRoute && !isOAuthRoute && hasRootSecret) {
       return withCorsHeaders(
         Response.json(
           { error: 'Unauthorized', message: 'Valid Bearer token required.' },
           {
             status: 401,
-            headers: { 'WWW-Authenticate': 'Bearer' },
+            headers: { 'WWW-Authenticate': edgeChallenge },
           },
         ),
         corsHeaders,
@@ -673,17 +771,23 @@ export default {
     if (
       isUiRoute ||
       isApiRoute ||
+      oauthPrefix ||
       request.headers.has('x-ui-base-path') ||
-      request.headers.has('x-api-base-path')
+      request.headers.has('x-api-base-path') ||
+      request.headers.has('x-oauth-prefix')
     ) {
       const forwardHeaders = new Headers(baseRequest.headers);
       forwardHeaders.delete('x-ui-base-path');
       forwardHeaders.delete('x-api-base-path');
+      forwardHeaders.delete('x-oauth-prefix');
       if (isUiRoute) {
         forwardHeaders.set('x-ui-base-path', route.uiBasePath);
       }
       if (isApiRoute) {
         forwardHeaders.set('x-api-base-path', route.apiBasePath);
+      }
+      if (oauthPrefix) {
+        forwardHeaders.set('x-oauth-prefix', oauthPrefix);
       }
       forwarded = new Request(baseRequest, { headers: forwardHeaders });
     }

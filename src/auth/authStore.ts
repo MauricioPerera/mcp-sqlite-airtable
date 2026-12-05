@@ -355,11 +355,23 @@ export class AuthStore {
   }
 
   private revokeUiSessionsForUser(userId: string): void {
-    const exists = this.driver.get<{ name: string }>(
+    const uiExists = this.driver.get<{ name: string }>(
       `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '_mcp_ui_sessions'`,
     );
-    if (exists) {
+    if (uiExists) {
       this.driver.run(`DELETE FROM "_mcp_ui_sessions" WHERE "user_id" = ?`, userId);
+    }
+    const oauthTokensExists = this.driver.get<{ name: string }>(
+      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '_mcp_oauth_tokens'`,
+    );
+    if (oauthTokensExists) {
+      this.driver.run(`DELETE FROM "_mcp_oauth_tokens" WHERE "user_id" = ?`, userId);
+    }
+    const oauthCodesExists = this.driver.get<{ name: string }>(
+      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" = '_mcp_oauth_codes'`,
+    );
+    if (oauthCodesExists) {
+      this.driver.run(`DELETE FROM "_mcp_oauth_codes" WHERE "user_id" = ?`, userId);
     }
   }
 

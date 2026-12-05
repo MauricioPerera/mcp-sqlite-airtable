@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import * as z from 'zod/v4';
 import type { McpServer } from '@modelcontextprotocol/server';
 import {
@@ -10,8 +11,13 @@ import {
   encodeCursor,
 } from '../types.js';
 import type { SqliteStoreCore } from '../db/sqliteStoreCore.js';
+import { validateIdentifier } from '../db/sqlSafety.js';
 import type { EventHub } from '../events/eventHub.js';
-import { validateWebhookUrl } from '../events/webhookDispatcher.js';
+import {
+  isStandardWebhookSecret,
+  validateWebhookUrl,
+  verifyStandardWebhookCallback,
+} from '../events/webhookDispatcher.js';
 import {
   assertPermission,
   canReadPhysicalTable,
@@ -22,8 +28,16 @@ import {
 
 export const EVENTS_EXTENSION_ID = 'io.modelcontextprotocol/events';
 
+const EventNameSchema = z.enum([
+  'sqlite.record.created',
+  'sqlite.record.updated',
+  'sqlite.record.deleted',
+  'sqlite.record.changed',
+]);
+
 const EventArgumentsSchema = z
   .object({
+    baseId: z.string().min(1).optional(),
     table: z.string().min(1).default('*'),
     operations: z.array(CrudOperationSchema).optional(),
     filters: z.array(FilterConditionSchema).optional(),
@@ -35,30 +49,16 @@ const EventArgumentsSchema = z
 const EventsListParamsSchema = z.object({}).passthrough();
 
 const EventsPollParamsSchema = z.object({
-  name: z
-    .enum([
-      'sqlite.record.created',
-      'sqlite.record.updated',
-      'sqlite.record.deleted',
-      'sqlite.record.changed',
-    ])
-    .default('sqlite.record.changed'),
+  name: EventNameSchema.default('sqlite.record.changed'),
   arguments: EventArgumentsSchema.optional(),
   subscriptionId: z.string().min(1).optional(),
-  cursor: z.string().optional(),
+  cursor: z.string().nullish(),
   maxEvents: z.number().int().min(1).max(500).optional(),
   ack: z.boolean().optional(),
 });
 
 const EventsSubscribeParamsSchema = z.object({
-  name: z
-    .enum([
-      'sqlite.record.created',
-      'sqlite.record.updated',
-      'sqlite.record.deleted',
-      'sqlite.record.changed',
-    ])
-    .default('sqlite.record.changed'),
+  name: EventNameSchema.default('sqlite.record.changed'),
   subscriptionName: z.string().optional(),
   arguments: EventArgumentsSchema.optional(),
   delivery: z
@@ -73,34 +73,41 @@ const EventsSubscribeParamsSchema = z.object({
       }),
     ])
     .optional(),
-  cursor: z.string().optional(),
-  ttlMs: z.number().int().positive().max(30 * 24 * 60 * 60 * 1000).optional(),
+  cursor: z.string().nullish(),
+  ttlMs: z.number().int().positive().max(30 * 24 * 60 * 60 * 1000).nullish(),
 });
 
-const EventsUnsubscribeParamsSchema = z.object({
-  id: z.string().min(1),
-});
+const EventsUnsubscribeParamsSchema = z.union([
+  z.object({
+    id: z.string().min(1),
+  }),
+  z.object({
+    name: EventNameSchema.default('sqlite.record.changed'),
+    arguments: EventArgumentsSchema.optional(),
+    delivery: z.object({
+      mode: z.literal('webhook'),
+      url: z.url(),
+    }),
+  }),
+]);
 
 const EventsStreamParamsSchema = z.object({
-  name: z
-    .enum([
-      'sqlite.record.created',
-      'sqlite.record.updated',
-      'sqlite.record.deleted',
-      'sqlite.record.changed',
-    ])
-    .default('sqlite.record.changed'),
+  name: EventNameSchema.default('sqlite.record.changed'),
   arguments: EventArgumentsSchema.optional(),
-  cursor: z.string().optional(),
+  cursor: z.string().nullish(),
   heartbeatMs: z.number().int().min(0).max(60000).optional(),
 });
 
 const EVENT_INPUT_JSON_SCHEMA = {
   type: 'object',
   properties: {
+    baseId: {
+      type: 'string',
+      description: 'Optional Airtable Base ID (e.g. "htmx_demo"). Omit for default base or raw SQLite tables.',
+    },
     table: {
       type: 'string',
-      description: 'Table name to watch, or "*" for all user tables.',
+      description: 'Table slug/name to watch, or "*" for all tables.',
       default: '*',
     },
     operations: {
@@ -167,6 +174,7 @@ const EVENT_CATALOG = [
   {
     name: 'sqlite.record.created',
     description: 'Emitted when a new row is inserted into a watched SQLite table.',
+    delivery: ['webhook'],
     inputSchema: EVENT_INPUT_JSON_SCHEMA,
     payloadSchema: EVENT_PAYLOAD_JSON_SCHEMA,
     supportedModes: ['poll', 'push', 'webhook'],
@@ -175,6 +183,7 @@ const EVENT_CATALOG = [
     name: 'sqlite.record.updated',
     description:
       'Emitted when a row is updated in a watched SQLite table, with before/after snapshots and changedFields.',
+    delivery: ['webhook'],
     inputSchema: EVENT_INPUT_JSON_SCHEMA,
     payloadSchema: EVENT_PAYLOAD_JSON_SCHEMA,
     supportedModes: ['poll', 'push', 'webhook'],
@@ -182,6 +191,7 @@ const EVENT_CATALOG = [
   {
     name: 'sqlite.record.deleted',
     description: 'Emitted when a row is deleted from a watched SQLite table.',
+    delivery: ['webhook'],
     inputSchema: EVENT_INPUT_JSON_SCHEMA,
     payloadSchema: EVENT_PAYLOAD_JSON_SCHEMA,
     supportedModes: ['poll', 'push', 'webhook'],
@@ -190,11 +200,37 @@ const EVENT_CATALOG = [
     name: 'sqlite.record.changed',
     description:
       'Emitted on any combination of create, update, or delete operations matching table and column filters.',
+    delivery: ['webhook'],
     inputSchema: EVENT_INPUT_JSON_SCHEMA,
     payloadSchema: EVENT_PAYLOAD_JSON_SCHEMA,
     supportedModes: ['poll', 'push', 'webhook'],
   },
 ];
+
+function resolvePhysicalEventTable(args?: { baseId?: string; table?: string }): string {
+  const table = args?.table?.trim() || '*';
+  if (table === '*') return '*';
+  const baseId = args?.baseId?.trim();
+  if (baseId && baseId !== 'default' && !table.includes('__')) {
+    return validateIdentifier(`${validateIdentifier(baseId)}__${validateIdentifier(table)}`);
+  }
+  return validateIdentifier(table);
+}
+
+function deterministicWebhookSubscriptionId(
+  principalId: string,
+  webhookUrl: string,
+  eventName: string,
+  physicalTable: string,
+  operations: CrudOperation[],
+  filters: unknown[],
+): string {
+  const digest = createHash('sha256')
+    .update(JSON.stringify([principalId, webhookUrl, eventName, physicalTable, operations, filters]))
+    .digest('hex')
+    .slice(0, 32);
+  return `sub_${digest}`;
+}
 
 function resolveOperations(
   eventName: string,
@@ -224,12 +260,13 @@ export function attachEventsExtension(
   const server = mcp.server;
 
   server.registerCapabilities({
+    events: {},
     extensions: {
       [EVENTS_EXTENSION_ID]: {
         listChanged: false,
       },
     },
-  });
+  } as Parameters<typeof server.registerCapabilities>[0]);
 
   server.setRequestHandler(
     'events/list',
@@ -239,6 +276,7 @@ export function attachEventsExtension(
       return {
         resultType: 'complete',
         eventTypes: EVENT_CATALOG,
+        events: EVENT_CATALOG,
       };
     },
   );
@@ -249,6 +287,7 @@ export function attachEventsExtension(
     async (params) => {
       const p = getPrincipal();
       const args = params.arguments ?? { table: '*' };
+      const targetTable = resolvePhysicalEventTable(args);
       if (params.subscriptionId) {
         const sub = store.getSubscription(params.subscriptionId);
         if (sub && sub.table !== '*') {
@@ -257,9 +296,9 @@ export function attachEventsExtension(
         } else {
           assertPermission(p, 'events');
         }
-      } else if (args.table !== '*') {
-        assertPermission(p, 'events', { physicalTable: args.table });
-        assertPermission(p, 'read', { physicalTable: args.table });
+      } else if (targetTable !== '*') {
+        assertPermission(p, 'events', { physicalTable: targetTable });
+        assertPermission(p, 'read', { physicalTable: targetTable });
       } else {
         assertPermission(p, 'events');
       }
@@ -267,12 +306,12 @@ export function attachEventsExtension(
       const operations = resolveOperations(params.name, args.operations);
       const polled = store.pollEvents({
         subscriptionId: params.subscriptionId,
-        table: args.table,
+        table: targetTable,
         operations,
         filters: args.filters,
         changedFields: args.changedFields,
         matchTarget: args.matchTarget,
-        cursor: params.cursor,
+        cursor: params.cursor ?? undefined,
         limit: params.maxEvents,
         ack: params.ack,
       });
@@ -302,9 +341,10 @@ export function attachEventsExtension(
     async (params) => {
       const p = getPrincipal();
       const args = params.arguments ?? { table: '*' };
-      if (args.table !== '*') {
-        assertPermission(p, 'events', { physicalTable: args.table });
-        assertPermission(p, 'read', { physicalTable: args.table });
+      const targetTable = resolvePhysicalEventTable(args);
+      if (targetTable !== '*') {
+        assertPermission(p, 'events', { physicalTable: targetTable });
+        assertPermission(p, 'read', { physicalTable: targetTable });
       } else {
         assertPermission(p, 'events');
         if (!hasUnrestrictedTableScope(p, ['events', 'read'])) {
@@ -321,18 +361,54 @@ export function attachEventsExtension(
               allowPrivate: hub.allowPrivateWebhooks,
             }).toString()
           : undefined;
+      const webhookSecret =
+        params.delivery?.mode === 'webhook' ? params.delivery.secret : undefined;
+
+      if (webhookSecret && webhookSecret.startsWith('whsec_') && !isStandardWebhookSecret(webhookSecret)) {
+        throw new Error('Secreto de webhook inválido (formato whsec_ incorrecto).');
+      }
+
+      const useStandardWebhookChallenge = Boolean(
+        webhookUrl && webhookSecret && isStandardWebhookSecret(webhookSecret),
+      );
+      const deterministicId = useStandardWebhookChallenge
+        ? deterministicWebhookSubscriptionId(
+            p.id,
+            webhookUrl!,
+            params.name,
+            targetTable,
+            operations,
+            args.filters ?? [],
+          )
+        : undefined;
+
+      if (useStandardWebhookChallenge && deterministicId && webhookUrl && webhookSecret) {
+        await verifyStandardWebhookCallback({
+          subscriptionId: deterministicId,
+          url: webhookUrl,
+          secret: webhookSecret,
+          allowPrivate: hub.allowPrivateWebhooks,
+        });
+      }
+
+      const ttlMs =
+        params.ttlMs !== undefined && params.ttlMs !== null
+          ? params.ttlMs
+          : useStandardWebhookChallenge
+            ? 24 * 60 * 60 * 1000
+            : undefined;
 
       const sub = store.createSubscription({
+        id: deterministicId,
         name: params.subscriptionName,
-        table: args.table,
+        table: targetTable,
         operations,
         filters: args.filters,
         changedFields: args.changedFields,
         matchTarget: args.matchTarget,
         webhookUrl,
-        webhookSecret:
-          params.delivery?.mode === 'webhook' ? params.delivery.secret : undefined,
-        ttlMs: params.ttlMs,
+        webhookSecret,
+        ttlMs,
       });
 
       hub.notifyResourcesListChanged();
@@ -353,13 +429,33 @@ export function attachEventsExtension(
     { params: EventsUnsubscribeParamsSchema },
     async (params) => {
       const p = getPrincipal();
-      const sub = store.getSubscription(params.id);
+      let subId: string;
+      if ('id' in params) {
+        subId = params.id;
+      } else {
+        const args = params.arguments ?? { table: '*' };
+        const targetTable = resolvePhysicalEventTable(args);
+        const operations = resolveOperations(params.name, args.operations);
+        const normalizedUrl = validateWebhookUrl(params.delivery.url, {
+          allowPrivate: hub.allowPrivateWebhooks,
+        }).toString();
+        subId = deterministicWebhookSubscriptionId(
+          p.id,
+          normalizedUrl,
+          params.name,
+          targetTable,
+          operations,
+          args.filters ?? [],
+        );
+      }
+
+      const sub = store.getSubscription(subId);
       if (sub && sub.table !== '*') {
         assertPermission(p, 'events', { physicalTable: sub.table });
       } else {
         assertPermission(p, 'events');
       }
-      const unsubscribed = store.deleteSubscription(params.id);
+      const unsubscribed = store.deleteSubscription(subId);
       if (unsubscribed) {
         hub.notifyResourcesListChanged();
       }
@@ -376,9 +472,10 @@ export function attachEventsExtension(
     async (params, ctx) => {
       const p = getPrincipal();
       const args = params.arguments ?? { table: '*' };
-      if (args.table !== '*') {
-        assertPermission(p, 'events', { physicalTable: args.table });
-        assertPermission(p, 'read', { physicalTable: args.table });
+      const targetTable = resolvePhysicalEventTable(args);
+      if (targetTable !== '*') {
+        assertPermission(p, 'events', { physicalTable: targetTable });
+        assertPermission(p, 'read', { physicalTable: targetTable });
       } else {
         assertPermission(p, 'events');
       }
@@ -453,7 +550,7 @@ export function attachEventsExtension(
 
       const unsubscribe = hub.addStreamListener(
         {
-          table: args.table,
+          table: targetTable,
           operations,
           filters: args.filters ?? [],
           changedFields: args.changedFields,
@@ -498,7 +595,7 @@ export function attachEventsExtension(
           while (!ctx.mcpReq.signal.aborted && replayed < MAX_REPLAY_EVENTS) {
             const batchLimit = Math.min(200, MAX_REPLAY_EVENTS - replayed);
             const backlog = store.pollEvents({
-              table: args.table,
+              table: targetTable,
               operations,
               filters: args.filters,
               changedFields: args.changedFields,
