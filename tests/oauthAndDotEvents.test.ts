@@ -9,7 +9,7 @@ import { EventHub } from '../src/events/eventHub.js';
 import { AuthStore } from '../src/auth/authStore.js';
 import { startHttpServer } from '../src/mcp/httpServer.js';
 import { signStandardWebhook } from '../src/events/webhookDispatcher.js';
-import { OAUTH_TOKEN_PREFIX } from '../src/auth/oauthServer.js';
+import { OAUTH_TOKEN_PREFIX, OAuthStore } from '../src/auth/oauthServer.js';
 import worker, { AirtableMcpAgent, type Env } from '../src/worker.js';
 import type { DurableObjectStorageLike } from '../src/db/durableObjectSqlDriver.js';
 
@@ -150,6 +150,107 @@ describe('OAuth 2.1 + Standard Webhooks + ChatGPT/Dot Events Push', () => {
     const baseUrl = `http://127.0.0.1:${httpHandle.port}`;
     return { driver, store, hub, airtable, authStore, apiToken, httpHandle, baseUrl };
   }
+
+  it('asigna un ID por conexión OAuth y lo conserva al renovar aunque usuario y cliente coincidan', async () => {
+    const { authStore, baseUrl, httpHandle } = await setupOAuthHttpServer();
+    const username = 'shared-account';
+    const password = 'SyntheticTestPassword-1';
+    authStore.createUser({ name: username, role: 'read_only', password, createdBy: 'test' });
+    const redirectUri = 'http://127.0.0.1:32123/callback';
+    const registered = await fetch(baseUrl + '/oauth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_name: 'desktop', redirect_uris: [redirectUri], token_endpoint_auth_method: 'none' }),
+    });
+    expect(registered.status).toBe(201);
+    const { client_id: clientId } = await registered.json() as { client_id: string };
+
+    const tokenRequest = (body: Record<string, string>) => fetch(baseUrl + '/oauth/token', {
+      method: 'POST',
+      body: new URLSearchParams({ client_id: clientId, resource: httpHandle.mcpUrl, ...body }),
+    });
+    const getTokens = async (res: Response) => {
+      expect(res.status).toBe(200);
+      return res.json() as Promise<{ access_token: string; refresh_token: string }>;
+    };
+
+    async function authorize() {
+      const { challenge, verifier } = pkcePair();
+      const query = new URLSearchParams({
+        client_id: clientId, redirect_uri: redirectUri, response_type: 'code',
+        code_challenge: challenge, code_challenge_method: 'S256', resource: httpHandle.mcpUrl,
+      });
+      const consent = await fetch(baseUrl + '/oauth/authorize?' + query);
+      expect(consent.status).toBe(200);
+      const approved = await fetch(baseUrl + '/oauth/authorize', {
+        method: 'POST', redirect: 'manual',
+        body: new URLSearchParams({ pending_id: extractPendingId(await consent.text()), username, password }),
+      });
+      expect(approved.status).toBe(303);
+      const code = new URL(approved.headers.get('location')!).searchParams.get('code')!;
+      return getTokens(await tokenRequest({
+        grant_type: 'authorization_code', redirect_uri: redirectUri, code, code_verifier: verifier,
+      }));
+    }
+
+    async function whoami(token: string) {
+      const client = new Client({ name: 'desktop', version: '1.0.0' });
+      try {
+        await client.connect(new StreamableHTTPClientTransport(new URL(httpHandle.mcpUrl), {
+          requestInit: { headers: { Authorization: 'Bearer ' + token } },
+        }));
+        const res = await client.callTool({ name: 'auth_whoami', arguments: {} });
+        expect(res.isError).not.toBe(true);
+        return (res.structuredContent as { principal: { id: string; deviceId: string } }).principal;
+      } finally {
+        await client.close();
+      }
+    }
+
+    const [first, second] = await Promise.all([authorize(), authorize()]);
+    const [a, b] = await Promise.all([whoami(first.access_token), whoami(second.access_token)]);
+    expect(a.id).toBe(b.id);
+    expect(a.deviceId).toMatch(/^[a-f0-9-]{36}$/);
+    expect(b.deviceId).toMatch(/^[a-f0-9-]{36}$/);
+    expect(a.deviceId).not.toBe(b.deviceId);
+    const refreshed = await getTokens(await tokenRequest({
+      grant_type: 'refresh_token', refresh_token: first.refresh_token,
+    }));
+    expect((await whoami(refreshed.access_token)).deviceId).toBe(a.deviceId);
+    expect((await tokenRequest({
+      grant_type: 'refresh_token', refresh_token: first.refresh_token,
+    })).status).toBe(400);
+  });
+
+  it('migra tokens anteriores sin invalidarlos y asigna su ID en la renovación', async () => {
+    const { driver, authStore, httpHandle } = await setupOAuthHttpServer();
+    const { user } = authStore.createUser({ name: 'legacy', role: 'read_only', createdBy: 'test' });
+    driver.exec('ALTER TABLE "_mcp_oauth_tokens" DROP COLUMN "device_id"');
+    const now = Math.floor(Date.now() / 1000);
+    const resource = httpHandle.mcpUrl;
+    const clientId = 'legacy-client';
+    const accessToken = OAUTH_TOKEN_PREFIX + randomBytes(32).toString('base64url');
+    const refreshToken = 'mcp_or_' + randomBytes(32).toString('base64url');
+    for (const [kind, raw] of [['access', accessToken], ['refresh', refreshToken]]) {
+      driver.run(
+        `INSERT INTO "_mcp_oauth_tokens"
+          (token_hash, token_kind, client_id, resource, scope, principal_type, user_id, expires_at, created_at)
+          VALUES (?, ?, ?, ?, 'mcp:full', 'user', ?, ?, ?)`,
+        createHash('sha256').update(raw).digest('hex'), kind, clientId, resource, user.id, now + 300, now,
+      );
+    }
+    const oauth = new OAuthStore(driver);
+    expect(oauth.authenticateAccessToken(accessToken, authStore, undefined, resource))
+      .toMatchObject({ id: user.id });
+    const renewed = oauth.exchangeRefreshToken({ clientId, refreshToken, expectedResource: resource, authStore });
+    expect(renewed.ok).toBe(true);
+    if (!renewed.ok) throw new Error(renewed.description);
+    const auth = new OAuthStore(driver); // migration is idempotent; ID does not live in process memory.
+    const principal = auth.authenticateAccessToken(renewed.tokens.access_token, authStore, undefined, resource);
+    expect(principal?.deviceId).toMatch(/^[a-f0-9-]{36}$/);
+    expect(auth.authenticateAccessToken(renewed.tokens.access_token, authStore, undefined, resource + '/other'))
+      .toBeNull();
+  });
 
   it('completa flujo OAuth 2.1 PKCE S256 + DCR + Standard Webhooks challenge/delivery + identity unsubscribe + revocación', async () => {
     const { authStore, apiToken, httpHandle, baseUrl } = await setupOAuthHttpServer();

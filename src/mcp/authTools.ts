@@ -31,11 +31,12 @@ export function attachAuthTools(
     {
       title: 'Identidad y Permisos Actuales',
       description:
-        'Devuelve el usuario autenticado actual, su rol y sus permisos efectivos sobre bases y tablas.',
+        'Devuelve el usuario autenticado actual, su rol, sus permisos efectivos y el ID de su conexión OAuth, si existe.',
       inputSchema: z.object({}),
       outputSchema: z.object({
         principal: z.object({
           id: z.string(),
+          deviceId: z.uuid().optional(),
           name: z.string(),
           role: UserRoleSchema,
           isRootAdmin: z.boolean(),
@@ -54,6 +55,7 @@ export function attachAuthTools(
       return jsonResult({
         principal: {
           id: p.id,
+          ...(p.deviceId ? { deviceId: p.deviceId } : {}),
           name: p.name,
           role: p.role,
           isRootAdmin: p.isRootAdmin,
