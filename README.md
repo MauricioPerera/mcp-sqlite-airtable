@@ -190,6 +190,9 @@ Permite que el agente genere y publique formularios, tablas, tableros Kanban y l
 - Para otros secretos, los webhooks salientes incluyen `X-MCP-Event-Id`, `X-MCP-Timestamp`, `X-MCP-Subscription-Id` (o `X-MCP-Automation-Id`) y `X-MCP-Signature: sha256=<hex>` (`HMAC-SHA256` sobre `${timestamp}.${body}`). Se bloquean redirecciones 3xx y direcciones privadas/loopback/metadata por defecto.
 
 ### Autenticación OAuth 2.1 + PKCE (`S256`) para ChatGPT/Dot y Claude
+
+**[Conectar AgentBase a Dot y generar un token temporal](docs/CONNECT-DOT.md)**: configuración OAuth, credencial de una sola tabla y prueba de webhook con un formulario sin sondeo.
+
 - Tanto el servidor HTTP Node (`src/mcp/httpServer.ts`) como el Worker (`src/worker.ts`) exponen metadata RFC 9728 (`/.well-known/oauth-protected-resource/mcp`), RFC 8414 (`/.well-known/oauth-authorization-server`), registro dinámico RFC 7591 (`/oauth/register` restringido a redirecciones confiables), autorización `/oauth/authorize`, `/oauth/token` y `/oauth/revoke` (y sus variantes con prefijo `/w/<workspaceId>` en Workers).
 - La pantalla de consentimiento acepta `MCP_API_TOKEN`, un token `mcp_u_...` o **usuario + contraseña** PBKDF2 y emite tokens `mcp_oa_...` / `mcp_or_...` guardados solo como hash SHA-256 en SQLite.
 
