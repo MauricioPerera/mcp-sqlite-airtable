@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { EventOccurrence, EventSubscription } from '../types.js';
 
 export interface ValidateWebhookUrlOptions {
@@ -263,6 +263,35 @@ export function signWebhookPayload(
     .digest('hex');
 }
 
+export function isStandardWebhookSecret(secret?: string): boolean {
+  if (!secret || !secret.startsWith('whsec_')) {
+    return false;
+  }
+  const rawB64 = secret.slice(6);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(rawB64)) {
+    return false;
+  }
+  const key = Buffer.from(rawB64, 'base64');
+  if (key.length < 24 || key.length > 64) {
+    return false;
+  }
+  const normalized = key.toString('base64').replace(/=+$/, '');
+  return rawB64 === normalized || rawB64 === key.toString('base64');
+}
+
+export function signStandardWebhook(
+  secret: string,
+  messageId: string,
+  timestampSec: number,
+  body: string,
+): string {
+  const key = Buffer.from(secret.slice(6), 'base64');
+  const mac = createHmac('sha256', key)
+    .update(`${messageId}.${timestampSec}.${body}`, 'utf8')
+    .digest('base64');
+  return `v1,${mac}`;
+}
+
 export interface WebhookDispatchOptions {
   timeoutMs?: number;
   allowPrivate?: boolean;
@@ -309,6 +338,103 @@ export async function dispatchSignedWebhook(
   }
 }
 
+export async function verifyStandardWebhookCallback(opts: {
+  subscriptionId: string;
+  url: string;
+  secret: string;
+  allowPrivate?: boolean;
+  allowHttp?: boolean;
+  timeoutMs?: number;
+}): Promise<void> {
+  if (!isStandardWebhookSecret(opts.secret)) {
+    throw new Error('Secreto de webhook inválido: se requiere formato Standard Webhooks whsec_<base64>.');
+  }
+  const validated = validateWebhookUrl(opts.url, {
+    allowPrivate: opts.allowPrivate,
+    allowHttp: opts.allowHttp,
+  });
+  if (validated.hash) {
+    throw new Error('Webhook URL must not include fragments.');
+  }
+  if (!opts.allowPrivate) {
+    await assertResolvedHostPublicInNode(validated.hostname);
+  }
+
+  const challenge = randomUUID();
+  const messageId = `verify_${randomUUID()}`;
+  const timestampSec = Math.floor(Date.now() / 1000);
+  const payload = JSON.stringify({ type: 'verification', challenge });
+  const signature = signStandardWebhook(opts.secret, messageId, timestampSec, payload);
+
+  const response = await fetch(validated.toString(), {
+    method: 'POST',
+    redirect: 'manual',
+    signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000),
+    headers: {
+      'content-type': 'application/json',
+      'webhook-id': messageId,
+      'webhook-timestamp': String(timestampSec),
+      'webhook-signature': signature,
+      'x-mcp-subscription-id': opts.subscriptionId,
+    },
+    body: payload,
+  });
+
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(
+      `Webhook verification to ${validated.hostname} rejected redirect status ${response.status}.`,
+    );
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`Webhook verification failed with HTTP ${response.status}`);
+  }
+
+  let responseText = '';
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > 4096) {
+            await reader.cancel().catch(() => {});
+            throw new Error('Respuesta de verificación del callback demasiado grande.');
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    responseText = Buffer.concat(
+      chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)),
+    ).toString('utf8');
+  }
+
+  let parsedEcho: unknown;
+  try {
+    const parsed = JSON.parse(responseText) as { challenge?: unknown };
+    parsedEcho = parsed?.challenge;
+  } catch {
+    parsedEcho = undefined;
+  }
+
+  const expectedBuf = Buffer.from(challenge, 'utf8');
+  const receivedBuf = Buffer.from(typeof parsedEcho === 'string' ? parsedEcho : '', 'utf8');
+  if (
+    receivedBuf.length !== expectedBuf.length ||
+    !timingSafeEqual(receivedBuf, expectedBuf)
+  ) {
+    throw new Error('Falló la verificación del callback: challenge incorrecto.');
+  }
+}
+
 export async function deliverWebhook(
   subscription: EventSubscription,
   occurrence: EventOccurrence,
@@ -318,25 +444,51 @@ export async function deliverWebhook(
     return false;
   }
 
-  const body = JSON.stringify({
-    subscriptionId: subscription.id,
-    event: occurrence,
-  });
-  const timestamp = occurrence.timestamp;
-  const headers: Record<string, string> = {
-    'content-type': 'application/json',
-    'x-mcp-event-id': occurrence.eventId,
-    'x-mcp-subscription-id': subscription.id,
-    'x-mcp-timestamp': timestamp,
-  };
+  let body: string;
+  let headers: Record<string, string>;
 
-  if (subscription.webhookSecret) {
-    const signature = signWebhookPayload(
-      subscription.webhookSecret,
-      timestamp,
-      body,
-    );
-    headers['x-mcp-signature'] = `sha256=${signature}`;
+  if (subscription.webhookSecret && isStandardWebhookSecret(subscription.webhookSecret)) {
+    const timestampSec = Math.floor(Date.now() / 1000);
+    body = JSON.stringify({
+      eventId: occurrence.eventId,
+      name: occurrence.name,
+      timestamp: occurrence.timestamp,
+      data: occurrence.data,
+      cursor: occurrence.cursor,
+    });
+    headers = {
+      'content-type': 'application/json',
+      'webhook-id': occurrence.eventId,
+      'webhook-timestamp': String(timestampSec),
+      'webhook-signature': signStandardWebhook(
+        subscription.webhookSecret,
+        occurrence.eventId,
+        timestampSec,
+        body,
+      ),
+      'x-mcp-subscription-id': subscription.id,
+    };
+  } else {
+    body = JSON.stringify({
+      subscriptionId: subscription.id,
+      event: occurrence,
+    });
+    const timestamp = occurrence.timestamp;
+    headers = {
+      'content-type': 'application/json',
+      'x-mcp-event-id': occurrence.eventId,
+      'x-mcp-subscription-id': subscription.id,
+      'x-mcp-timestamp': timestamp,
+    };
+
+    if (subscription.webhookSecret) {
+      const signature = signWebhookPayload(
+        subscription.webhookSecret,
+        timestamp,
+        body,
+      );
+      headers['x-mcp-signature'] = `sha256=${signature}`;
+    }
   }
 
   try {

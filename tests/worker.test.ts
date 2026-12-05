@@ -245,7 +245,9 @@ describe('Cloudflare Worker (AirtableMcpAgent + createMcpHandler + DurableObject
       env,
     );
     expect(unauth.status).toBe(401);
-    expect(unauth.headers.get('www-authenticate')).toBe('Bearer');
+    expect(unauth.headers.get('www-authenticate')).toBe(
+      'Bearer resource_metadata="https://worker.example.com/.well-known/oauth-protected-resource/mcp"',
+    );
     expect(unauth.headers.get('access-control-allow-origin')).toBe(
       'https://app.example.com',
     );

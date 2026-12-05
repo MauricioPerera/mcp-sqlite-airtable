@@ -12,6 +12,12 @@ import type { SqliteStore } from '../db/sqliteStore.js';
 import type { EventHub } from '../events/eventHub.js';
 import { AirtableEngine } from '../airtable/airtableEngine.js';
 import { AuthStore } from '../auth/authStore.js';
+import {
+  handleOAuthRequest,
+  isOAuthEndpointPath,
+  OAUTH_TOKEN_PREFIX,
+  OAuthStore,
+} from '../auth/oauthServer.js';
 import { UiStore } from '../ui/uiStore.js';
 import { handleUiRequest } from '../ui/htmxRouter.js';
 import { runWithPrincipal } from '../auth/authContext.js';
@@ -60,7 +66,13 @@ async function forwardNodeToWebHandler(
     for (const [key, val] of Object.entries(req.headers)) {
       const lowerKey = key.toLowerCase();
       // Strip internal path-override headers from external callers
-      if (lowerKey === 'x-ui-base-path' || lowerKey === 'x-api-base-path') continue;
+      if (
+        lowerKey === 'x-ui-base-path' ||
+        lowerKey === 'x-api-base-path' ||
+        lowerKey === 'x-oauth-prefix'
+      ) {
+        continue;
+      }
       if (typeof val === 'string') {
         headers.set(key, val);
       } else if (Array.isArray(val)) {
@@ -225,6 +237,7 @@ export async function startHttpServer(
     options.airtable ??
     new AirtableEngine(options.store, options.hub, options.onError);
   const authStore = options.authStore ?? new AuthStore(options.store.getDriver());
+  const oauthStore = new OAuthStore(options.store.getDriver());
   const uiStore = options.uiStore ?? new UiStore(options.store.getDriver());
 
   const mcpHandler = createMcpHandler(
@@ -301,9 +314,19 @@ export async function startHttpServer(
       return;
     }
 
+    const remoteIp = req.socket?.remoteAddress;
+    const isLoopbackPeer =
+      remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+    const forwardedProto = isLoopbackPeer
+      ? (typeof req.headers['x-forwarded-proto'] === 'string'
+          ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+          : undefined)
+      : undefined;
+    const reqScheme = forwardedProto === 'https' ? 'https' : 'http';
+
     let reqUrl: URL;
     try {
-      reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? host}`);
+      reqUrl = new URL(req.url ?? '/', `${reqScheme}://${req.headers.host ?? host}`);
     } catch {
       res.writeHead(400, { 'content-type': 'application/json' });
       res.end(
@@ -315,24 +338,58 @@ export async function startHttpServer(
       return;
     }
 
+    const rootSecretFp = options.apiToken
+      ? createHash('sha256').update(options.apiToken, 'utf8').digest('hex')
+      : undefined;
+
+    if (isOAuthEndpointPath(reqUrl.pathname)) {
+      void forwardNodeToWebHandler(req, res, reqUrl, async (webReq) =>
+        (await handleOAuthRequest(webReq, {
+          oauthStore,
+          authStore,
+          origin: reqUrl.origin,
+          verifyRootToken: (token) =>
+            Boolean(options.apiToken && constantTimeTokenMatch(token, options.apiToken)),
+          getRootSecretFingerprint: () => rootSecretFp,
+        })) ?? new Response('Not Found', { status: 404 }),
+      ).catch((err) => {
+        options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+        }
+        if (!res.writableEnded) {
+          res.end(JSON.stringify({ error: 'InternalError' }));
+        }
+      });
+      return;
+    }
+
     const isUiRoute = reqUrl.pathname === '/app' || reqUrl.pathname.startsWith('/app/');
     const authHeader =
       typeof req.headers.authorization === 'string'
         ? req.headers.authorization
         : undefined;
     const rawBearer = extractNodeBearerToken(authHeader);
+    const bearerChallenge = `Bearer resource_metadata="${reqUrl.origin}/.well-known/oauth-protected-resource/mcp"`;
 
     let principal: AuthPrincipal | null = null;
     if (rawBearer) {
       if (options.apiToken && constantTimeTokenMatch(rawBearer, options.apiToken)) {
         principal = ROOT_ADMIN_PRINCIPAL;
+      } else if (rawBearer.startsWith(OAUTH_TOKEN_PREFIX)) {
+        principal = oauthStore.authenticateAccessToken(
+          rawBearer,
+          authStore,
+          rootSecretFp,
+          `${reqUrl.origin}/mcp`,
+        );
       } else {
         principal = authStore.authenticateToken(rawBearer);
       }
       if (!principal) {
         res.writeHead(401, {
           'content-type': 'application/json',
-          'www-authenticate': 'Bearer',
+          'www-authenticate': bearerChallenge,
         });
         res.end(
           JSON.stringify({
@@ -345,7 +402,7 @@ export async function startHttpServer(
     } else if (!isUiRoute && options.apiToken) {
       res.writeHead(401, {
         'content-type': 'application/json',
-        'www-authenticate': 'Bearer',
+        'www-authenticate': bearerChallenge,
       });
       res.end(
         JSON.stringify({
@@ -359,12 +416,6 @@ export async function startHttpServer(
     }
 
     if (isUiRoute) {
-      const rootSecretFp = options.apiToken
-        ? createHash('sha256').update(options.apiToken, 'utf8').digest('hex')
-        : undefined;
-      const remoteIp = req.socket?.remoteAddress;
-      const isLoopbackPeer =
-        remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
       void forwardNodeToWebHandler(req, res, reqUrl, (webReq) =>
         handleUiRequest(webReq, {
           uiStore,

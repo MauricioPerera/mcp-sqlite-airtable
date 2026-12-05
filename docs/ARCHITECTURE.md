@@ -73,15 +73,15 @@ sequenceDiagram
 
 ---
 
-## 4. Mapa de Módulos (`src/` — `39` archivos `.ts` en `10` directorios)
+## 4. Mapa de Módulos (`src/` — `40` archivos `.ts` en `10` directorios)
 
 | Directorio | Archivo(s) | Responsabilidad | Detalle |
 |---|---|---|---|
 | Raíz `src/` | `index.ts`, `types.ts`, `worker.ts` | CLI Node (`http`/`stdio`), esquemas Zod/cursores compartidos y Worker `AirtableMcpAgent` multi-workspace. | [src/README.md](../src/README.md) |
 | `src/db/` | `sqlDriver.ts`, `nodeSqliteDriver.ts`, `durableObjectSqlDriver.ts`, `sqlSafety.ts`, `sqliteStoreCore.ts`, `sqliteStore.ts` | Abstracción `SqlDriver`, seguridad SQL (lexer + CTE/JOIN/schema guards), CRUD transaccional y `_mcp_events`. | [src/db/README.md](../src/db/README.md) |
-| `src/events/` | `filterEngine.ts`, `webhookDispatcher.ts`, `eventHub.ts` | 13 operadores de filtro, despacho anti-SSRF HMAC-SHA256 (`BoundedWebhookQueue`) y hub multicanal (`MAX_STREAM_LISTENERS = 200`). | [src/events/README.md](../src/events/README.md) |
+| `src/events/` | `filterEngine.ts`, `webhookDispatcher.ts`, `eventHub.ts` | 13 operadores de filtro, despacho anti-SSRF HMAC-SHA256 y Standard Webhooks v1 `whsec_...` (`BoundedWebhookQueue`) + hub multicanal (`MAX_STREAM_LISTENERS = 200`). | [src/events/README.md](../src/events/README.md) |
 | `src/airtable/` | `types.ts`, `formulaEngine.ts`, `fieldEngine.ts`, `automationEngine.ts`, `templates.ts`, `baseSnapshot.ts`, `airtableEngine.ts` | 19 tipos de campo, fórmulas AST sin `eval`, CSV seguro CWE-1236, vistas, automatizaciones `maxDepth`, snapshots `1.0` y 3 plantillas. | [src/airtable/README.md](../src/airtable/README.md) |
-| `src/auth/` | `authTypes.ts`, `authStore.ts`, `authContext.ts` | RBAC fail-closed (`admin`, `read_write`, `read_only`, `custom`), hashes SHA-256 + PBKDF2-SHA256 y `AsyncLocalStorage`. | [src/auth/README.md](../src/auth/README.md) |
+| `src/auth/` | `authTypes.ts`, `authStore.ts`, `authContext.ts`, `oauthServer.ts` | RBAC fail-closed (`admin`, `read_write`, `read_only`, `custom`), hashes SHA-256 + PBKDF2-SHA256, `AsyncLocalStorage` y servidor OAuth 2.1 + PKCE S256 / DCR. | [src/auth/README.md](../src/auth/README.md) |
 | `src/api/` | `restApi.ts` | API REST `/api/v1/*`, OpenAPI 3.1 dinámico, paginación/filtros/CSV y SSE filtrado sin fuga de cursor. | [src/api/README.md](../src/api/README.md) |
 | `src/ui/` | `uiTypes.ts`, `uiStore.ts`, `htmxRenderer.ts`, `htmxRouter.ts` | Formularios y vistas HTMX (`/app/*`), sesiones `HttpOnly`, CSRF vinculado a sesión, anti-IDOR y rate limiting. | [src/ui/README.md](../src/ui/README.md) |
 | `src/mcp/` | `createServer.ts`, `eventsExtension.ts`, `airtableTools.ts`, `authTools.ts`, `uiTools.ts`, `httpServer.ts` | Registro de 64 tools y 16 recursos MCP, SEP-3415 y transporte HTTP Node endurecido. | [src/mcp/README.md](../src/mcp/README.md) |
@@ -90,7 +90,7 @@ sequenceDiagram
 
 ---
 
-## 5. Modelo de Datos Interno en SQLite (`13` tablas `_mcp_*`)
+## 5. Modelo de Datos Interno en SQLite (`17` tablas `_mcp_*`)
 
 1. `_mcp_events`: bitácora secuencial (`seq`, `event_id`, `table_name`, `operation`, `row_id`, `before_json`, `after_json`, `changed_fields_json`, `created_at`) con poda por `maxEvents` (`50,000`).
 2. `_mcp_subscriptions`: suscripciones filtradas persistentes con `last_seq`, `webhook_url`, `webhook_secret` y `expires_at`.
@@ -105,6 +105,10 @@ sequenceDiagram
 11. `_mcp_ui_pages`: formularios y vistas HTML/HTMX (`id`, `slug`, `type`, `title`, `base_id`, `table_slug`, `access_mode`, `enabled`, `config_json`).
 12. `_mcp_ui_meta`: metadatos UI incluyendo la llave `csrf_secret` HMAC persistente por workspace.
 13. `_mcp_ui_sessions`: sesiones web del navegador (`token_hash` SHA-256, `principal_type`, `user_id`, `expires_at`, `created_at`, `secret_fp` de token raíz).
+14. `_mcp_oauth_clients`: clientes OAuth 2.1 registrados vía RFC 7591 (`client_id`, `resource`, `metadata_json`, `client_secret_hash`).
+15. `_mcp_oauth_pending`: solicitudes de consentimiento PKCE `S256` pendientes de validación de credenciales (`pending_id`, `code_challenge`, `expires_at`).
+16. `_mcp_oauth_codes`: códigos de autorización OAuth de un solo uso vinculados a usuario/root (`code_hash`, `code_challenge`, `principal_type`, `user_id`, `secret_fp`).
+17. `_mcp_oauth_tokens`: access/refresh tokens OAuth (`mcp_oa_...` / `mcp_or_...`) guardados únicamente como hash SHA-256 y revocados al deshabilitar/rotar usuario o `MCP_API_TOKEN`.
 
 Las tablas creadas vía `AirtableEngine` incluyen `id INTEGER PRIMARY KEY AUTOINCREMENT`, `created_at TEXT` y `updated_at TEXT`. Las restricciones `unique` usan índices parciales determinísticos (`_idx_uniq_<sha256_24>`).
 
@@ -147,7 +151,7 @@ Las tablas creadas vía `AirtableEngine` incluyen `id INTEGER PRIMARY KEY AUTOIN
 
 1. **RBAC Fail-Closed y Aislamiento:** `allowedBases: []` y `allowedTables: []` deniegan todo por defecto; `auth_*` exige administrador global sin restricciones (`isGlobalAdminPrincipal`); `events_subscribe` con `table="*"` y automatizaciones con `trigger.table="*"` exigen alcance sin restricciones de `tableRules` (`hasUnrestrictedTableScope`); expansión `expandLinks` y `/export?viewId=...` validan pertenencia y permiso de lectura en tablas destino.
 2. **Guardia SQL (`extractSqlReferencedTables`):** lexer de una sola pasada sin AST externo que rechaza tablas `_mcp_*`/`_cf_*`/`cf_agent*`/`sqlite_*`/`pragma_*`, esquemas fuera de `main`/`temp`, sombreado de CTEs calificados (`main.tabla`), `TRIM/EXTRACT(... FROM ...)` falsos positivos y *comma-joins* tras subconsultas, funciones de tabla (`json_each`), `NOT INDEXED`, `INDEXED BY` o cadenas `JOIN ... ON/USING`.
-3. **Criptografía y Sesiones Web:** tokens `mcp_u_*` guardados solo como hash SHA-256; contraseñas web con `pbkdf2_sha256` (`100,000` iteraciones, verificación asíncrona con balanceo temporal dummy si falta la cuenta); sesiones web en `_mcp_ui_sessions` revocadas al instante al rotar token, cambiar contraseña/rol/permisos, deshabilitar usuario o rotar `MCP_API_TOKEN` (`secret_fp`).
+3. **Criptografía, OAuth 2.1 y Sesiones Web:** tokens `mcp_u_*`, `mcp_oa_*` y `mcp_or_*` guardados solo como hash SHA-256; OAuth 2.1 con PKCE `S256`, DCR limitado a `redirect_uris` confiables (`chatgpt.com`, `claude.ai`, `claude.com`, `localhost`/`127.0.0.1`) y metadata RFC 9728/8414; contraseñas web con `pbkdf2_sha256` (`100,000` iteraciones, verificación asíncrona con balanceo temporal dummy si falta la cuenta); sesiones web en `_mcp_ui_sessions` y tokens/códigos en `_mcp_oauth_*` revocados al instante al rotar token, cambiar contraseña/rol/permisos, deshabilitar usuario o rotar `MCP_API_TOKEN` (`secret_fp`).
 4. **Endurecimiento HTMX & REST (`/app/*` y `/api/v1/*`):**
    - Protección IDOR (`404` antes de `PATCH`/`DELETE`), bloqueo de columnas usadas en `forcedFilters` y campos ocultos, proyección de `visibleFields` previa a `?q=`.
    - CSRF HMAC vinculado a sesión/principal + validación `Origin`/`Sec-Fetch-Site`, *rate limiting* acotado en `_login` y `public_submit`, lectura de cuerpo en streaming con tope (`256 KB` UI / `1 MB` REST), neutralización CSV `CWE-1236` (`'`), validación estricta de `redirectUrl` (`HTTP 303` fuera de HTMX) y CSP sin JS inline.
@@ -160,4 +164,4 @@ Las tablas creadas vía `AirtableEngine` incluyen `id INTEGER PRIMARY KEY AUTOIN
 
 - **Local (`src/index.ts` + `src/mcp/httpServer.ts`):** `NodeSqliteDriver` (`WAL`) por `--transport http` o `--transport stdio`.
 - **VPS Linux (`systemd` + `Nginx` TLS):** servicio Node HTTP persistente (`127.0.0.1:3000`, `MCP_ALLOWED_HOSTS` y proxy Nginx inverso HTTPS con proxy buffering desactivado para SSE en `/mcp`, `/api/v1/events/stream` y `/app/*/events`).
-- **Cloudflare Workers (`src/worker.ts`, `wrangler.jsonc` / `cloudflare.config.ts`):** `AirtableMcpAgent extends Agent` + `DurableObjectSqlDriver`. Aplica `ALLOWED_HOSTNAMES` globalmente, rechaza `X-Workspace-Id` en rutas `/app`, evita aprovisionar DOs vacíos ante sondas anónimas `/w/<ghost>/app` o tokens `mcp_u_*` falsos antes de inicializar el esquema, e inyecta `x-ui-base-path` y `x-api-base-path` eliminando cabeceras externas equivalentes.
+- **Cloudflare Workers (`src/worker.ts`, `wrangler.jsonc` / `cloudflare.config.ts`):** `AirtableMcpAgent extends Agent` + `DurableObjectSqlDriver`. Aplica `ALLOWED_HOSTNAMES` globalmente, soporta rutas OAuth con prefijo `/w/<ws>/...`, rechaza `X-Workspace-Id` en rutas `/app`, evita aprovisionar DOs vacíos ante sondas anónimas `/w/<ghost>/app` o tokens `mcp_u_*`/`mcp_oa_*` falsos antes de inicializar el esquema, e inyecta `x-ui-base-path`, `x-api-base-path` y `x-oauth-prefix` eliminando cabeceras externas equivalentes.
