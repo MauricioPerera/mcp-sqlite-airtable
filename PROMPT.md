@@ -6,7 +6,7 @@ canonical_url: https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md
 repository: https://github.com/MauricioPerera/mcp-sqlite-airtable
 ---
 
-> Estado vigente: [arquitectura](docs/ARCHITECTURE.md), [inventario generado](docs/INVENTORY.md) y [correcciones EGM](docs/EGM-REMEDIATION.md). Los recuentos y verificaciones de versiones anteriores no sustituyen el discovery actual. Node dispone de webhooks durables y MCP Apps; Worker expone el subconjunto de adaptadores implementados.
+> Estado vigente: [arquitectura](docs/ARCHITECTURE.md), [inventario generado](docs/INVENTORY.md). Los recuentos y verificaciones de versiones anteriores no sustituyen el discovery actual. Node dispone de webhooks durables y MCP Apps; Worker expone el subconjunto de adaptadores implementados.
 
 
 # `AgentBase` — Runbook Maestro para Asistentes IA

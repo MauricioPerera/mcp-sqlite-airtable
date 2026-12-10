@@ -26,4 +26,4 @@ El perfil Worker no publica herramientas o paneles de webhooks administrados ni 
 
 ## UI y evidencia
 
-Generar con npm run build:ui; comprobar con npm run check:ui. Las fuentes están en scripts/webhook-ui y widget.js; los TS de HTML son salidas generadas. Los informes VERIFICACION-* documentan pruebas anteriores; consulta la [arquitectura vigente](docs/ARCHITECTURE.md) y el informe EGM del despliegue para el estado posterior.
+Generar con npm run build:ui; comprobar con npm run check:ui. Las fuentes están en scripts/webhook-ui y widget.js; los TS de HTML son salidas generadas. Consulta la [arquitectura vigente](docs/ARCHITECTURE.md) para las capacidades de cada runtime.

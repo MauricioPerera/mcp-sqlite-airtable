@@ -14,8 +14,8 @@ npm run --silent dot:token -- --url https://agentbase.example.com/mcp \
 Si lo ejecutás en el VPS y el token administrador está en un archivo de entorno del servicio, Node puede leerlo directamente, sin copiarlo ni imprimirlo. Ajustá la ruta y el puerto a tu servicio y usá una cuenta que ya tenga permiso de leer ese archivo:
 
 ```bash
-node --env-file=/etc/mcp-airtable/server.env scripts/dot-token.mjs \
-  --url http://127.0.0.1:8795/mcp --base dot_demo --table respuestas
+node --env-file=/ruta/privada/agentbase.env scripts/dot-token.mjs \
+  --url http://127.0.0.1:3000/mcp --base dot_demo --table respuestas
 ```
 
 El comando imprime un **token temporal `mcp_u_…`** una sola vez. Tiene solo lectura y eventos sobre esa tabla, sin escritura, acceso administrativo ni SQL libre. Vence en 30 minutos; podés ajustar el plazo con `--ttl-minutes` (de 5 a 120). Copiá el token desde tu terminal local y pegalo solo en la pantalla de autorización de AgentBase. No lo pegues en el chat ni uses el token administrador para autorizar al Dot. Conservá el ID del usuario que imprime el comando para poder revocarlo.

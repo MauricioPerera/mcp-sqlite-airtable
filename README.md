@@ -1,10 +1,6 @@
 # AgentBase — Base Relacional, HTMX UI y Eventos en Vivo para Agentes IA
 
-> Estado vigente: [arquitectura](docs/ARCHITECTURE.md), [inventario generado](docs/INVENTORY.md) y [correcciones EGM](docs/EGM-REMEDIATION.md). Los recuentos y verificaciones de versiones anteriores no sustituyen el discovery actual. Node dispone de webhooks durables y MCP Apps; Worker expone el subconjunto de adaptadores implementados.
-
-La corrección de las alertas npm está documentada en [seguridad de dependencias](docs/DEPENDENCY-REMEDIATION-2026-12-10.md).
-
-La implementación desplegada y probada con Dot está documentada en [verificación del VPS y Dot](docs/DEPLOYMENT-VERIFICATION-2026-12-09.md). Incluye papelera con restauración selectiva, formularios y vistas MCP Apps, webhooks durables y actualización de la UI por eventos.
+> Estado vigente: [arquitectura](docs/ARCHITECTURE.md), [inventario generado](docs/INVENTORY.md). Los recuentos y verificaciones de versiones anteriores no sustituyen el discovery actual. Node dispone de webhooks durables y MCP Apps; Worker expone el subconjunto de adaptadores implementados.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/MauricioPerera/mcp-sqlite-airtable)
 
@@ -53,6 +49,10 @@ Funciona como una **alternativa *headless* y web HTMX a Airtable orientada a age
   - Para despliegue desde tu máquina: CLI oficial `cf` **`>= 1.0.0-rc.7`** (`cf auth login`), `npx wrangler deploy`, o el asistente visual `npm run cf:setup`.
 
 ---
+
+## Instalación limpia y privacidad
+
+Una instalación nueva crea la estructura interna y la base lógica predeterminada, sin registros de otra instancia. No contiene conversaciones, usuarios, credenciales, webhooks, respaldos ni registros de otra instancia. Las plantillas de ejemplo son opcionales y contienen datos ficticios. Consulta [privacidad y distribución](docs/PRIVACY.md) y [configuración de iconos por tabla](docs/TABLE-ICONS.md).
 
 ## Instalación, scripts y compilación
 
@@ -328,5 +328,3 @@ cf deploy --secrets-file .env.secrets
 
 > [!NOTE]
 > El paquete `cf@1.0.0-rc.7` viene incluido en `devDependencies`, por lo que `npm run cf:setup`, `npm run cf:build`, `npm run cf:dev` y `npm run cf:deploy` utilizan automáticamente [cloudflare.config.ts](cloudflare.config.ts) con Build Output `v1`. Al mismo tiempo, [wrangler.jsonc](wrangler.jsonc) habilita el botón **Deploy to Cloudflare**, Workers Builds y `npx wrangler deploy`.
-
-La corrección de los hallazgos EGM posteriores a la limpieza está descrita en [docs/EGM-POST-AUDIT.md](docs/EGM-POST-AUDIT.md).

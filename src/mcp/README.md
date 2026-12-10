@@ -40,7 +40,7 @@ El [inventario generado](../../docs/INVENTORY.md) enumera módulos, herramientas
 
 ## Contrato vigente
 
-Consulta [arquitectura](../../docs/ARCHITECTURE.md) y [correcciones EGM](../../docs/EGM-REMEDIATION.md). Los informes VERIFICACION-* documentan pruebas históricas, no un inventario actual.
+Consulta [arquitectura](../../docs/ARCHITECTURE.md).
 
 - [apiTools.ts](apiTools.ts)
 - [apiWidget.ts](apiWidget.ts)
