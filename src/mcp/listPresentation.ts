@@ -1,3 +1,4 @@
+import {TABLE_ICONS} from './tableIconCatalog.js';
 import {Visualization,resolveVisualization} from './visualization.js';
 import { QueryControls } from './listQueryConfig.js';
 import { validateQueryFilter } from './listQueries.js';
@@ -11,6 +12,7 @@ import {assertPermission,type AuthPrincipal} from '../auth/authTypes.js';
 import {RecordUiConfig,recordSchema} from './recordPresentation.js';
 
 export const ListUiConfig=RecordUiConfig.omit({sections:true}).extend({
+ icon:z.enum(TABLE_ICONS.map(choice=>choice.id)).optional(),
  queryControls:QueryControls.optional(),
  visualization:Visualization.optional(),
  mode:z.enum(['auto','table','cards']).optional(),
@@ -33,9 +35,9 @@ export function getListPresentation(store:SqliteStoreCore,at:AirtableEngine|unde
 const result=(o:Record<string,unknown>)=>({content:[{type:'text' as const,text:JSON.stringify(o)}],structuredContent:o});
 export function attachListPresentation(mcp:McpServer,store:SqliteStoreCore,hub:EventHub,principal:()=>AuthPrincipal,at?:AirtableEngine){
  ensure(store);
- mcp.registerTool('list_ui_get',{title:'Consultar diseño del listado',description:'Consulta tipos y configuración visual del listado de una tabla física, independiente de las fichas single. Inspeccionar antes de personalizar.',inputSchema:z.object({table:z.string().min(1)}),annotations:{readOnlyHint:true,destructiveHint:false}},async({table})=>{assertPermission(principal(),'read',{physicalTable:table});return result({table,...recordSchema(store,at,table),config:getListUiConfig(store,table)});});
- mcp.registerTool('list_ui_configure',{title:'Personalizar diseño del listado',description:'Guarda diseño sin código: mode auto/table/cards y visualization {type:table/cards/kanban/bar/donut/calendar,groupBy,metric:count/sum/avg/min/max,valueField,dateField,titleField,month}, columns (orden y selección), título, subtítulo, insignias, destacados, formatos/etiquetas por campo, moneda, densidad, color y maxCardFields. queryControls permite habilitar búsqueda/filtros/orden, searchFields/filterFields/sortFields, searchPlaceholder, defaultFilters (field/operator/value), defaultSort (field/direction) y pageSize 1..100. Cambia controles y consultas iniciales sin modificar la definición de vistas guardadas. Configuración por tabla, independiente del single. No cambia datos, filtros, orden de registros ni suscripciones; las columnas ocultas por una vista siguen excluidas. Parche: conserva propiedades y campos omitidos; arrays reemplazan. reset=true restaura automático. Abrir o Actualizar aplica cambios.',inputSchema:z.object({table:z.string().min(1),config:ListUiConfig,reset:z.boolean().default(false)}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},async({table,config,reset})=>{
-  assertPermission(principal(),'schema',{physicalTable:table});const schema=recordSchema(store,at,table),names=new Set(schema.fields.map(f=>f.name));const previous=reset?{}:getListUiConfig(store,table);
+ mcp.registerTool('list_ui_get',{title:'Consultar diseño del listado',description:'Consulta tipos y configuración visual del listado de una tabla física, independiente de las fichas single. Inspeccionar antes de personalizar.',inputSchema:z.object({table:z.string().min(1)}),annotations:{readOnlyHint:true,destructiveHint:false}},async({table})=>{assertPermission(principal(),'read',{physicalTable:table});return result({table,...recordSchema(store,at,table),icons:TABLE_ICONS,config:getListUiConfig(store,table)});});
+ mcp.registerTool('list_ui_configure',{title:'Personalizar diseño del listado',description:'Guarda diseño sin código: icon (identificador Lucide de la tabla; table restaura el predeterminado), mode auto/table/cards y visualization {type:table/cards/kanban/bar/donut/calendar,groupBy,metric:count/sum/avg/min/max,valueField,dateField,titleField,month}, columns (orden y selección), título, subtítulo, insignias, destacados, formatos/etiquetas por campo, moneda, densidad, color y maxCardFields. queryControls permite habilitar búsqueda/filtros/orden, searchFields/filterFields/sortFields, searchPlaceholder, defaultFilters (field/operator/value), defaultSort (field/direction) y pageSize 1..100. Cambia controles y consultas iniciales sin modificar la definición de vistas guardadas. Configuración por tabla, independiente del single. No cambia datos, filtros, orden de registros ni suscripciones; las columnas ocultas por una vista siguen excluidas. Parche: conserva propiedades y campos omitidos; arrays reemplazan. reset=true restaura automático. Abrir o Actualizar aplica cambios.',inputSchema:z.object({table:z.string().min(1),config:ListUiConfig,reset:z.boolean().default(false)}),annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true}},async({table,config,reset})=>{
+  assertPermission(principal(),'schema',{physicalTable:table});const schema=recordSchema(store,at,table),names=new Set(schema.fields.map(f=>f.name));const current=getListUiConfig(store,table),previous=reset?{}:current;
   const next=ListUiConfig.parse({...previous,...config,fields:{...previous.fields,...config.fields},queryControls:{...previous.queryControls,...config.queryControls}});
   const refs=[next.titleField,next.subtitleField,...next.columns??[],...next.badgeFields??[],...next.highlights??[],...Object.keys(next.fields??{}),...(next.queryControls?.searchFields??[]),...(next.queryControls?.filterFields??[]),...(next.queryControls?.sortFields??[]),...(next.queryControls?.defaultFilters??[]).map(f=>f.field),...(next.queryControls?.defaultSort??[]).map(f=>f.field)].filter((v):v is string=>typeof v==='string');
   if(refs.some(name=>!names.has(name)))throw new Error('El diseño contiene un campo que no existe.');
@@ -44,6 +46,7 @@ export function attachListPresentation(mcp:McpServer,store:SqliteStoreCore,hub:E
   new Intl.NumberFormat(next.locale??'es-MX');new Intl.DateTimeFormat(next.locale??'es-MX',next.timeZone?{timeZone:next.timeZone}:{});
   for(const field of Object.values(next.fields??{}))if(field.currency)new Intl.NumberFormat(next.locale??'es-MX',{style:'currency',currency:field.currency});
   store.getDriver().run('INSERT INTO _mcp_list_ui (table_name,config_json,updated_at) VALUES (?,?,?) ON CONFLICT(table_name) DO UPDATE SET config_json=excluded.config_json,updated_at=excluded.updated_at',table,JSON.stringify(next),new Date().toISOString());
-  hub.notifyResourceUpdated(`sqlite://list-ui/${encodeURIComponent(table)}`);return result({saved:true,table,config:next,refreshRequired:true});
+  hub.notifyResourceUpdated(`sqlite://list-ui/${encodeURIComponent(table)}`);
+  if((current.icon??'table')!==(next.icon??'table'))hub.notifyResourceUpdated('sqlite://content/catalog');return result({saved:true,table,config:next,refreshRequired:true});
  });
 }

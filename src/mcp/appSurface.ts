@@ -1,3 +1,4 @@
+import {getListUiConfig} from './listPresentation.js';
 import { listSavedViews } from './savedViews.js';
 import {attachTrashAppSurface} from './trashAppSurface.js';
 import { readInteractiveList } from './listQueries.js';
@@ -11,11 +12,12 @@ import { assertPermission, canPerform, canReadPhysicalTable, type AuthPrincipal 
 import { widgetHtml } from './appWidget.js';
 import { getRecordPresentation } from './recordPresentation.js';
 
-export const AGENTBASE_UI_URI = 'ui://agentbase/table-v36.html';
+export const AGENTBASE_UI_URI = 'ui://agentbase/table-v37.html';
 const uri = AGENTBASE_UI_URI;
 export function attachAppSurface(mcp: McpServer, store: SqliteStoreCore, principal: () => AuthPrincipal, airtable?: AirtableEngine, navigationOrigin?:string): void {
   attachTrashAppSurface(mcp,store,principal,navigationOrigin);
   const uiMeta={ui:{csp:{connectDomains:navigationOrigin?[navigationOrigin]:[]}},'openai/widgetCSP':{connect_domains:navigationOrigin?[navigationOrigin]:[],resource_domains:[]},'openai/ui':{availableDisplayModes:['inline','fullscreen'],preferredDisplayMode:'fullscreen'}};
+  mcp.registerResource('agentbase-table-widget-v36','ui://agentbase/table-v36.html',{},async()=>({contents:[{uri:'ui://agentbase/table-v36.html',mimeType:'text/html;profile=mcp-app',text:widgetHtml,_meta:uiMeta}]}));
   mcp.registerResource('agentbase-table-widget-v35','ui://agentbase/table-v35.html',{},async()=>({contents:[{uri:'ui://agentbase/table-v35.html',mimeType:'text/html;profile=mcp-app',text:widgetHtml,_meta:uiMeta}]}));
   mcp.registerResource('agentbase-table-widget-v34','ui://agentbase/table-v34.html',{},async()=>({contents:[{uri:'ui://agentbase/table-v34.html',mimeType:'text/html;profile=mcp-app',text:widgetHtml,_meta:uiMeta}]}));
   mcp.registerResource('agentbase-table-widget-v33','ui://agentbase/table-v33.html',{},async()=>({contents:[{uri:'ui://agentbase/table-v33.html',mimeType:'text/html;profile=mcp-app',text:widgetHtml,_meta:uiMeta}]}));
@@ -95,7 +97,7 @@ export function attachAppSurface(mcp: McpServer, store: SqliteStoreCore, princip
     inputSchema:z.object({}), annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},
     _meta:{ui:{resourceUri:uri},'openai/ui':{entrypoints:[{type:'global'},{type:'thread'}]},'openai/outputTemplate':uri},
   }, async () => {
-    const tables=store.listTables().filter(t=>canReadPhysicalTable(principal(),t.name)).map(t=>({name:t.name}));
+    const tables=store.listTables().filter(t=>canReadPhysicalTable(principal(),t.name)).map(t=>({name:t.name,icon:getListUiConfig(store,t.name).icon??'table'}));
     const legacyViews=(airtable?.listViews() ?? []).filter(v=>canPerform(principal(),'read',{baseId:v.baseId,table:v.tableSlug})).map(v=>({id:v.id,name:v.name,baseId:v.baseId,table:v.tableSlug,type:v.type}));
     const saved=listSavedViews(store,principal()).map(v=>({id:v.id,savedViewId:v.id,name:v.name,baseId:'Consulta guardada',table:v.table,type:v.visualization?.type??v.type}));
     const views=[...legacyViews,...saved];

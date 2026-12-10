@@ -1,3 +1,5 @@
+import {createTableIcon} from './table-icons.js';
+import {openTableSettings} from './table-settings-ui.js';
 import {applyHostTheme} from './app-theme.js';
 import {mountUsers} from './scripts/user-admin-ui/users-ui.js';
 import {mountWebhooks} from './scripts/webhook-ui/webhooks-ui.js';
@@ -89,8 +91,8 @@ function header(title,subtitle,back) {
   root.append(top);
   const intro=el('section',undefined,'intro'); intro.append(el('div',back?'EXPLORADOR  /  '+back:'TU ESPACIO DE TRABAJO','eyebrow'),el('h1',title),el('p',subtitle,'intro-copy')); root.append(intro);
 }
-function catalogCard(title,description,badge,kind,action) {
-  const b=button('', 'catalog-card', action); const icon=el('span',kind==='view'?'◫':'▦','card-icon '+kind);icon.setAttribute('aria-hidden','true');
+function catalogCard(title,description,badge,kind,action,iconName) {
+  const b=button('', 'catalog-card', action); const icon=el('span',undefined,'card-icon '+kind);icon.setAttribute('aria-hidden','true');icon.append(createTableIcon(iconName||(kind==='view'?'bookmark':'table')));
   const body=el('span',undefined,'catalog-copy');body.append(el('strong',title),el('small',description));
   const right=el('span',undefined,'catalog-right');right.append(el('span',badge,'pill'),el('span','↗','arrow'));b.append(icon,body,right);return b;
 }
@@ -104,7 +106,7 @@ function renderCatalog(data) {
     const tables=data.tables.filter(t=>t.name.toLocaleLowerCase().includes(q));const views=(data.views||[]).filter(v=>`${v.name} ${v.baseId} ${v.table}`.toLocaleLowerCase().includes(q));
     const tableSection=el('section',undefined,'catalog-section');const tableHead=el('div',undefined,'section-heading');tableHead.append(el('h2','Tablas'),el('span',String(tables.length),'count'));tableSection.append(tableHead);
     if(!tables.length)tableSection.append(el('p',q?'No se encontraron tablas.':'No hay tablas disponibles.','empty'));
-    for(const t of tables)tableSection.append(catalogCard(t.name,'Tabla de datos','TABLA','table',()=>openTable(t.name)));
+    for(const t of tables)tableSection.append(catalogCard(t.name,'Tabla de datos','TABLA','table',()=>openTable(t.name),t.icon));
     const viewSection=el('section',undefined,'catalog-section');const viewHead=el('div',undefined,'section-heading');viewHead.append(el('h2','Vistas guardadas'),el('span',String(views.length),'count'));viewSection.append(viewHead);
     if(!views.length)viewSection.append(el('p',q?'No se encontraron vistas.':'Pídele a Dot que cree una vista para verla aquí.','empty'));
     for(const v of views)viewSection.append(catalogCard(v.name,`${v.baseId} · ${v.table}`,label(v.type).toUpperCase(),'view',()=>v.savedViewId?openSavedView(v.savedViewId):openView(v.id)));
@@ -112,12 +114,26 @@ function renderCatalog(data) {
   }
   search.addEventListener('input',draw);draw();
 }
+let tableSettingsOpening=false;
+async function configureTable(data) {
+ if(tableSettingsOpening)return;tableSettingsOpening=true;
+ const table=data.physicalTable||data.table;
+ try {
+  const settings=await app.callServerTool({name:'list_ui_get',arguments:{table}});
+  if(settings.isError)throw new Error('No se pudo abrir la configuración de la tabla.');
+  openTableSettings({table,icon:settings.structuredContent?.config?.icon,save:async icon=>{
+   const response=await app.callServerTool({name:'list_ui_configure',arguments:{table,config:{icon}}});
+   if(response.isError)throw new Error(response.content?.find(c=>c.type==='text')?.text||'No se pudo guardar el icono.');
+  }});
+ }catch(error){root.append(el('p',error.message,'error'));}finally{tableSettingsOpening=false;}
+}
 function renderTable(data) {
   internalNavigation.setDestination({savedViewId:data.savedViewId,viewId:data.viewId,table:data.physicalTable||data.table});
   root.classList.remove('record-profile','typed-list','entry-form');
   state=data;root.replaceChildren();const isView=Boolean(data.viewId||data.savedViewId||data.visualData);header(data.table,isView?`Vista ${label(data.visualization?.type||data.view?.type).toLowerCase()} · ${data.total} registros`:`${data.total} registros en esta tabla`,isView?'VISTA':'TABLA');
   const toolbar=el('div',undefined,'toolbar');const summary=el('div',undefined,'summary');summary.append(el('span','●','live-dot'),el('span',data.visualData?`${data.total} entradas en esta vista`:`${data.rows.length} registros en esta página`));
   const toolbarControls=el('div',undefined,'pager');
+  if(data.savedViewsCanSave)toolbarControls.append(button('Configurar tabla','button-secondary',()=>configureTable(data)));
   if(data.entryActions?.create)toolbarControls.append(button('Nueva entrada','button-secondary',()=>openEntryForm(data)));
   if(data.formTarget)toolbarControls.append(button('Crear vista','button-secondary',()=>call('agentbase_create_view_form',data.formTarget)));
   if(extensions.modelContext)toolbarControls.append(button('Usar en chat','button-secondary',()=>attachContext(data)));

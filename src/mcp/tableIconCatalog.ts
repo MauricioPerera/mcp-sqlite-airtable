@@ -1,0 +1,30 @@
+/** Stable, non-executable icon identifiers shared by the API and bundled UI. */
+export const TABLE_ICONS = [
+  {id:'table',label:'Tabla'},
+  {id:'file-text',label:'Publicaciones'},
+  {id:'message-square',label:'Mensajes'},
+  {id:'bell',label:'Alertas'},
+  {id:'users',label:'Personas'},
+  {id:'webhook',label:'Webhooks'},
+  {id:'folder',label:'Carpeta'},
+  {id:'calendar',label:'Calendario'},
+  {id:'shopping-cart',label:'Pedidos'},
+  {id:'package',label:'Productos'},
+  {id:'database',label:'Base de datos'},
+  {id:'book-open',label:'Documentación'},
+  {id:'briefcase',label:'Trabajo'},
+  {id:'image',label:'Imágenes'},
+  {id:'tag',label:'Etiquetas'},
+  {id:'chart-column',label:'Estadísticas'},
+  {id:'receipt-text',label:'Facturas'},
+  {id:'clipboard-list',label:'Tareas'},
+  {id:'mail',label:'Correo'},
+  {id:'globe',label:'Sitio web'},
+  {id:'home',label:'Inicio'},
+  {id:'list',label:'Lista'},
+  {id:'star',label:'Favoritos'},
+  {id:'bookmark',label:'Marcador'},
+  {id:'search',label:'Buscar'},
+] as const;
+
+export type TableIconName = typeof TABLE_ICONS[number]['id'];

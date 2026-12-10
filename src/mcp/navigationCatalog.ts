@@ -1,3 +1,4 @@
+import {getListUiConfig} from './listPresentation.js';
 import type {SqliteStoreCore} from '../db/sqliteStoreCore.js';
 import type {AirtableEngine} from '../airtable/airtableEngine.js';
 import {canPerform,canReadPhysicalTable,type AuthPrincipal} from '../auth/authTypes.js';
@@ -27,7 +28,7 @@ export function readNavigation(store:SqliteStoreCore,at:AirtableEngine,p:AuthPri
    return [{slug:m.slug,title:m.title,icon:m.icon,position:m.position,destination}];
   }catch{return [];}
  }).sort((a,b)=>a.position-b.position||a.slug.localeCompare(b.slug));
- const views=listSavedViews(store,p).filter(v=>{try{store.describeTable(v.table);if(v.viewId){const s=at.getView(v.viewId);return !!s&&canPerform(p,'read',{baseId:s.baseId,table:s.tableSlug});}return true;}catch{return false;}}).map(v=>({id:v.id,name:v.name,destination:{savedViewId:v.id}}));
- const tables=store.listTables().filter(t=>canReadPhysicalTable(p,t.name)).map(t=>({name:t.name,destination:{table:t.name}}));
+ const views=listSavedViews(store,p).filter(v=>{try{store.describeTable(v.table);if(v.viewId){const s=at.getView(v.viewId);return !!s&&canPerform(p,'read',{baseId:s.baseId,table:s.tableSlug});}return true;}catch{return false;}}).map(v=>({id:v.id,name:v.name,icon:getListUiConfig(store,v.table).icon??'bookmark',destination:{savedViewId:v.id}}));
+ const tables=store.listTables().filter(t=>canReadPhysicalTable(p,t.name)).map(t=>({name:t.name,icon:getListUiConfig(store,t.name).icon??'table',destination:{table:t.name}}));
  return {menus,views,tables,icons:navigationPaths};
 }

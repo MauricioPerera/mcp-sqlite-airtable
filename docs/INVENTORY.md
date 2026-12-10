@@ -5,11 +5,11 @@ Generado desde src y discovery MCP real en dos bases SQLite aisladas. Sin datos 
 | Superficie | Node | Worker |
 |---|---|---|
 | tools | 166 | 72 |
-| resources | 78 | 10 |
+| resources | 79 | 10 |
 | templates | 9 | 8 |
 | tables | 45 | 23 |
 
-## Módulos TypeScript (82)
+## Módulos TypeScript (83)
 
 - [src/airtable/airtableEngine.ts](../src/airtable/airtableEngine.ts)
 - [src/airtable/automationEngine.ts](../src/airtable/automationEngine.ts)
@@ -70,6 +70,7 @@ Generado desde src y discovery MCP real en dos bases SQLite aisladas. Sin datos 
 - [src/mcp/relationsTools.ts](../src/mcp/relationsTools.ts)
 - [src/mcp/savedNavigation.ts](../src/mcp/savedNavigation.ts)
 - [src/mcp/savedViews.ts](../src/mcp/savedViews.ts)
+- [src/mcp/tableIconCatalog.ts](../src/mcp/tableIconCatalog.ts)
 - [src/mcp/trashAppSurface.ts](../src/mcp/trashAppSurface.ts)
 - [src/mcp/uiTimeZone.ts](../src/mcp/uiTimeZone.ts)
 - [src/mcp/uiTools.ts](../src/mcp/uiTools.ts)
@@ -327,6 +328,7 @@ Generado desde src y discovery MCP real en dos bases SQLite aisladas. Sin datos 
 - `ui://agentbase/table-v34.html`
 - `ui://agentbase/table-v35.html`
 - `ui://agentbase/table-v36.html`
+- `ui://agentbase/table-v37.html`
 - `ui://agentbase/table-v4.html`
 - `ui://agentbase/table-v5.html`
 - `ui://agentbase/table-v6.html`
