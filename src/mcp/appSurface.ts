@@ -11,11 +11,13 @@ import { assertPermission, canPerform, canReadPhysicalTable, type AuthPrincipal 
 import { widgetHtml } from './appWidget.js';
 import { getRecordPresentation } from './recordPresentation.js';
 
-export const AGENTBASE_UI_URI = 'ui://agentbase/table-v34.html';
+export const AGENTBASE_UI_URI = 'ui://agentbase/table-v36.html';
 const uri = AGENTBASE_UI_URI;
 export function attachAppSurface(mcp: McpServer, store: SqliteStoreCore, principal: () => AuthPrincipal, airtable?: AirtableEngine, navigationOrigin?:string): void {
   attachTrashAppSurface(mcp,store,principal,navigationOrigin);
   const uiMeta={ui:{csp:{connectDomains:navigationOrigin?[navigationOrigin]:[]}},'openai/widgetCSP':{connect_domains:navigationOrigin?[navigationOrigin]:[],resource_domains:[]},'openai/ui':{availableDisplayModes:['inline','fullscreen'],preferredDisplayMode:'fullscreen'}};
+  mcp.registerResource('agentbase-table-widget-v35','ui://agentbase/table-v35.html',{},async()=>({contents:[{uri:'ui://agentbase/table-v35.html',mimeType:'text/html;profile=mcp-app',text:widgetHtml,_meta:uiMeta}]}));
+  mcp.registerResource('agentbase-table-widget-v34','ui://agentbase/table-v34.html',{},async()=>({contents:[{uri:'ui://agentbase/table-v34.html',mimeType:'text/html;profile=mcp-app',text:widgetHtml,_meta:uiMeta}]}));
   mcp.registerResource('agentbase-table-widget-v33','ui://agentbase/table-v33.html',{},async()=>({contents:[{uri:'ui://agentbase/table-v33.html',mimeType:'text/html;profile=mcp-app',text:widgetHtml,_meta:uiMeta}]}));
   mcp.registerResource('agentbase-table-widget-v32','ui://agentbase/table-v32.html',{},async()=>({contents:[{uri:'ui://agentbase/table-v32.html',mimeType:'text/html;profile=mcp-app',text:widgetHtml,_meta:uiMeta}]}));
   mcp.registerResource('agentbase-table-widget-v31','ui://agentbase/table-v31.html',{},async()=>({contents:[{uri:'ui://agentbase/table-v31.html',mimeType:'text/html;profile=mcp-app',text:widgetHtml,_meta:uiMeta}]}));

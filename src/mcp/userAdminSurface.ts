@@ -6,7 +6,7 @@ import type { AuthStore } from '../auth/authStore.js';
 import { assertPermission, buildPermissionsFromRole, canPerform, IdentityTypeSchema, PERMISSION_ACTIONS, PermissionActionSchema, TableRuleSchema, UserRoleSchema, type AuthPrincipal, type UserRecord } from '../auth/authTypes.js';
 import { usersHtml } from './userAdminWidget.js';
 
-export const USERS_UI_URI = 'ui://agentbase/users-v1.html';
+export const USERS_UI_URI = 'ui://agentbase/users-v2.html';
 export function userRevision(user: UserRecord): string {
   const { lastUsedAt: _, ...policy } = user;
   return createHash('sha256').update(JSON.stringify(policy)).digest('hex');
@@ -30,9 +30,9 @@ export function attachUserAdminSurface(mcp: McpServer, store: SqliteStoreCore, a
     ['agentbase_users_panel', 'Usuarios y accesos de AgentBase', [{ type: 'thread' }]],
     ['agentbase_show_users', 'Mostrar usuarios y accesos', []],
   ] as const) mcp.registerTool(name, { title, description: 'Abre la administración visual de usuarios finales y clientes MCP, roles, permisos por base/tabla, caducidad y credenciales. Solo administradores globales. Invocarla no modifica accesos.', inputSchema: z.object({}), annotations: { readOnlyHint: true, destructiveHint: false }, _meta: { ui: { resourceUri: USERS_UI_URI }, 'openai/ui': { entrypoints } } }, async () => output(read()));
-  mcp.registerResource('agentbase-users', USERS_UI_URI, { title: 'Usuarios y accesos', mimeType: 'text/html;profile=mcp-app' }, async () => {
+  for (const resourceUri of [USERS_UI_URI, 'ui://agentbase/users-v1.html']) mcp.registerResource(resourceUri === USERS_UI_URI ? 'agentbase-users' : 'agentbase-users-v1', resourceUri, { title: 'Usuarios y accesos', mimeType: 'text/html;profile=mcp-app' }, async () => {
     assertPermission(principal(), 'admin');
-    return { contents: [{ uri: USERS_UI_URI, mimeType: 'text/html;profile=mcp-app', text: usersHtml, _meta: { ui: { csp: { connectDomains: [], resourceDomains: [] } }, 'openai/ui': { preferredDisplayMode: 'fullscreen', availableDisplayModes: ['fullscreen', 'inline'] } } }] };
+    return { contents: [{ uri: resourceUri, mimeType: 'text/html;profile=mcp-app', text: usersHtml, _meta: { ui: { csp: { connectDomains: [], resourceDomains: [] } }, 'openai/ui': { preferredDisplayMode: 'fullscreen', availableDisplayModes: ['fullscreen', 'inline'] } } }] };
   });
   mcp.registerTool('agentbase_users_list', { title: 'Actualizar administración de accesos', inputSchema: z.object({}), annotations: { readOnlyHint: true }, _meta: { ui: { visibility: ['app'] } } }, async () => output(read()));
   mcp.registerTool('agentbase_users_save', { title: 'Guardar identidad y permisos', description: 'Guarda permisos desde el panel. Requiere la revisión vigente para editar. Los tokens nuevos se devuelven solo a la UI, fuera del contexto del modelo.', inputSchema: z.object({ id: z.string().optional(), expectedRevision: z.string().optional(), name: z.string().min(2).max(64), identityType: IdentityTypeSchema, description: z.string().max(300).optional(), role: UserRoleSchema, permissions, enabled: z.boolean(), expiresAt: z.iso.datetime().nullable(), password: z.string().min(8).max(128).optional() }), annotations: { readOnlyHint: false, destructiveHint: false }, _meta: { ui: { visibility: ['app'] } } }, async ({ id, expectedRevision, name, ...input }) => {

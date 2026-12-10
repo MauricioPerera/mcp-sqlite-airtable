@@ -8,19 +8,20 @@ const input = (value='', type='text') => { const n=el('input'); n.type=type; n.v
 const select = (options,value) => { const s=el('select'); for(const [v,text]of Object.entries(options)){const o=el('option',text);o.value=v;s.append(o);}s.value=value;return s; };
 const localDate = (value) => { if(!value)return ''; const d=new Date(value); return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16); };
 
-async function confirmAction(message) {
-  return new Promise(resolve=>{const d=el('dialog',undefined,'ua-token');d.append(el('h2','Confirmar cambio'),el('p',message));const row=el('div',undefined,'ua-actions');row.append(button('Cancelar',()=>d.close()),button('Confirmar',()=>d.close('yes'),'ua-primary'));d.append(row);d.onclose=()=>{const accepted=d.returnValue==='yes';d.remove();resolve(accepted);};document.body.append(d);d.showModal();});
+async function confirmAction(message,owner) {
+  return new Promise(resolve=>{const d=el('dialog',undefined,'ua-token');d.setAttribute('aria-label','Confirmar cambio');d.append(el('h2','Confirmar cambio'),el('p',message));const row=el('div',undefined,'ua-actions');row.append(button('Cancelar',()=>d.close()),button('Confirmar',()=>d.close('yes'),'ua-primary'));d.append(row);d.onclose=()=>{const accepted=d.returnValue==='yes';d.remove();resolve(accepted);};owner.append(d);d.showModal();});
 }
 
 export function mountUsers(root, app, initial, close) {
   let data=initial, selected=null, search='', kind='all', busy=false, dirty=false;
   const call = async(name,args={}) => { const r=await app.callServerTool({name,arguments:args}); if(r.isError)throw new Error(r.content?.find(c=>c.type==='text')?.text||'No se pudo completar la operación.'); return r; };
-  root.className='ua-root'; root.replaceChildren();
+  root.classList.add('ua-root'); root.replaceChildren();
+  const confirm=message=>confirmAction(message,root);
   const header=el('header',undefined,'ua-header');
   const heading=el('div');heading.append(el('div','AGENTBASE · ADMINISTRACIÓN','ua-eyebrow'),el('h1','Usuarios y accesos'),el('p','Gestiona quién puede entrar y qué puede hacer sobre tus datos.'));
   const actions=el('div',undefined,'ua-actions');
-  const refresh=button('Actualizar',()=>run(async()=>{if(dirty&&!await confirmAction('¿Descartar el borrador y actualizar?'))return;await reload();selected=null;drawList();drawEditor();}));
-  actions.append(refresh,button('Nueva identidad',async()=>{if(dirty&&!await confirmAction('¿Descartar el borrador?'))return;selected=null;drawEditor(true);},'ua-primary'));
+  const refresh=button('Actualizar',()=>run(async()=>{if(dirty&&!await confirm('¿Descartar el borrador y actualizar?'))return;await reload();selected=null;drawList();drawEditor();}));
+  actions.append(refresh,button('Nueva identidad',async()=>{if(dirty&&!await confirm('¿Descartar el borrador?'))return;selected=null;drawEditor(true);},'ua-primary'));
   if(close)actions.append(button('Volver a los datos',close));
   header.append(heading,actions);root.append(header);
   const status=el('p',undefined,'ua-status');status.setAttribute('role','status');root.append(status);
@@ -31,12 +32,12 @@ export function mountUsers(root, app, initial, close) {
   function announce(text,error=false){status.textContent=text;status.className='ua-status'+(error?' ua-error':'');}
   async function run(fn){if(busy)return;busy=true;root.setAttribute('aria-busy','true');for(const b of root.querySelectorAll('button'))b.disabled=true;try{await fn();}catch(e){announce(e.message,true);}finally{busy=false;root.removeAttribute('aria-busy');for(const b of root.querySelectorAll('button'))b.disabled=false;}}
   async function reload(){const r=await call('agentbase_users_list');data=r.structuredContent;}
-  async function choose(u){if(dirty&&!await confirmAction('¿Descartar los cambios sin guardar?'))return;selected=u;drawList();drawEditor();}
+  async function choose(u){if(dirty&&!await confirm('¿Descartar los cambios sin guardar?'))return;selected=u;drawList();drawEditor();}
   function drawList(){list.replaceChildren();const users=data.users.filter(u=>(kind==='all'||(u.identityType||'legacy')===kind)&&`${u.name} ${u.description||''}`.toLowerCase().includes(search));count.textContent=`${users.length} de ${data.users.length} identidades`;
     for(const u of users){const b=button('',()=>choose(u),'ua-person'+(selected?.id===u.id?' ua-selected':''));const expired=u.expiresAt&&Date.parse(u.expiresAt)<=Date.now();b.append(el('strong',u.name),el('span',`${types[u.identityType||'legacy']} · ${roles[u.role]}`),el('small',!u.enabled?'Pausado':expired?'Caducado':'Activo'));list.append(b);}if(!users.length)list.append(el('p','No hay identidades con este filtro.'));
   }
   function tokensDialog(token){
-    const dialog=el('dialog',undefined,'ua-token');dialog.append(el('h2','Guarda el token ahora'),el('p','Se muestra una sola vez. Úsalo como Bearer token en la conexión MCP o API. No se puede recuperar después.'));
+    const dialog=el('dialog',undefined,'ua-token');dialog.setAttribute('aria-label','Guarda el token ahora');dialog.append(el('h2','Guarda el token ahora'),el('p','Se muestra una sola vez. Úsalo como Bearer token en la conexión MCP o API. No se puede recuperar después.'));
     const value=el('textarea');value.value=token;value.readOnly=true;value.setAttribute('aria-label','Token recién emitido');value.spellcheck=false;dialog.append(value);
     const row=el('div',undefined,'ua-actions');row.append(button('Seleccionar token',()=>{value.focus();value.select();}),button('Ya lo guardé',()=>dialog.close(),'ua-primary'));dialog.append(row);dialog.onclose=()=>{value.value='';dialog.remove();};root.append(dialog);dialog.showModal();
   }
@@ -66,12 +67,12 @@ export function mountUsers(root, app, initial, close) {
     form.onsubmit=e=>{e.preventDefault();if(!form.reportValidity())return;void run(async()=>{
       const split=v=>[...new Set(v.split(',').map(x=>x.trim()).filter(Boolean))];const permissions={actions:data.actions.filter(a=>actionInputs[a].checked),allowedBases:split(bases.value),allowedTables:split(tables.value),tableRules:ruleRows.map(r=>({table:r.table.value.trim(),actions:data.actions.filter(a=>r.actions[a].checked)})),allowRawSql:raw.checked};
       if(new Set(permissions.tableRules.map(r=>r.table)).size!==permissions.tableRules.length)throw new Error('No repitas una tabla en las reglas.');
-      if(permissions.actions.includes('admin')&&!await confirmAction('Este permiso puede administrar accesos cuando el alcance es global. ¿Guardar esta configuración?'))return;
+      if(permissions.actions.includes('admin')&&!await confirm('Este permiso puede administrar accesos cuando el alcance es global. ¿Guardar esta configuración?'))return;
       const r=await call('agentbase_users_save',{...(u?{id:u.id,expectedRevision:u.revision}:{}),name:name.value,identityType:type.value,description:description.value,role:role.value,permissions,enabled:enabled.checked,expiresAt:expires.value?new Date(expires.value).toISOString():null,...(password.value?{password:password.value}:{})});
       password.value='';selected=r.structuredContent.user;dirty=false;await reload();selected=data.users.find(x=>x.id===selected.id);drawList();drawEditor();announce('Identidad guardada. Los permisos ya se aplican en MCP, API y web.');if(r._meta?.issuedToken)tokensDialog(r._meta.issuedToken);
     });};editor.append(form);
     if(u){const manage=el('div',undefined,'ua-manage');manage.append(el('h3','Acceso y credenciales'));
-      const act=async(action)=>{if(dirty&&!await confirmAction('Hay cambios sin guardar. ¿Continuar con la acción sobre la versión guardada?'))return;const message={pause:'¿Pausar esta identidad y revocar sus sesiones?',resume:'¿Activar esta identidad con sus permisos actuales?',rotate_token:'¿Rotar el token? El anterior dejará de funcionar y las sesiones se revocarán.',trash:'¿Enviar esta identidad a la papelera? El acceso se revocará; se podrá restaurar deshabilitada.'};if(!await confirmAction(message[action]))return;await run(async()=>{const r=await call('agentbase_users_action',{id:u.id,expectedRevision:u.revision,action});dirty=false;await reload();selected=data.users.find(x=>x.id===u.id)||null;drawList();drawEditor();announce(action==='trash'?'Identidad enviada a la papelera.':'Acción completada.');if(r._meta?.issuedToken)tokensDialog(r._meta.issuedToken);});};
+      const act=async(action)=>{if(dirty&&!await confirm('Hay cambios sin guardar. ¿Continuar con la acción sobre la versión guardada?'))return;const message={pause:'¿Pausar esta identidad y revocar sus sesiones?',resume:'¿Activar esta identidad con sus permisos actuales?',rotate_token:'¿Rotar el token? El anterior dejará de funcionar y las sesiones se revocarán.',trash:'¿Enviar esta identidad a la papelera? El acceso se revocará; se podrá restaurar deshabilitada.'};if(!await confirm(message[action]))return;await run(async()=>{const r=await call('agentbase_users_action',{id:u.id,expectedRevision:u.revision,action});dirty=false;await reload();selected=data.users.find(x=>x.id===u.id)||null;drawList();drawEditor();announce(action==='trash'?'Identidad enviada a la papelera.':'Acción completada.');if(r._meta?.issuedToken)tokensDialog(r._meta.issuedToken);});};
       if(u.id!==data.actorId)manage.append(button(u.enabled?'Pausar acceso':'Activar acceso',()=>act(u.enabled?'pause':'resume')),button('Rotar token',()=>act('rotate_token')),button('Enviar a papelera',()=>act('trash'),'ua-danger'));else manage.append(el('p','Tu propia identidad se protege frente a la revocación desde este panel.'));
       const table=select(Object.fromEntries(data.tables.map(t=>[t,t])),data.tables[0]||''),action=select(labels,'read'),check=el('p');table.setAttribute('aria-label','Tabla para comprobar acceso');action.setAttribute('aria-label','Acción para comprobar acceso');manage.append(el('h3','Comprobar acceso efectivo'),table,action,button('Comprobar permiso',()=>run(async()=>{const r=await call('agentbase_users_check_access',{user:u.id,table:table.value,action:action.value});check.textContent=r.structuredContent.allowed?'Permitido':'Denegado';check.setAttribute('role','status');})),check);editor.append(manage);
     }

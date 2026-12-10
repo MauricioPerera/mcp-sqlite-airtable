@@ -9,7 +9,7 @@ const names = { stripe: 'Stripe', standard: 'Standard Webhooks', hmac: 'HMAC' };
 const listValues = value => [...new Set(value.split(/[,\n]/).map(s => s.trim()).filter(Boolean))];
 async function confirmChange(title, text, action = 'Confirmar') {
   return new Promise(resolve => {
-    const d = el('dialog', undefined, 'wh-dialog'); const h = el('h2', title); const actions = el('div', undefined, 'wh-actions');
+    const d = el('dialog', undefined, 'wh-dialog'); d.setAttribute('aria-label', title); const h = el('h2', title); const actions = el('div', undefined, 'wh-actions');
     for (const [label, value] of [['Cancelar', ''], [action, 'yes']]) { const b = el('button', label, value ? 'wh-primary' : ''); b.type = 'button'; b.onclick = () => d.close(value); actions.append(b); }
     d.append(h, el('p', text), actions); d.onclose = () => { const accepted = d.returnValue === 'yes'; d.remove(); resolve(accepted); }; document.body.append(d); d.showModal();
   });
@@ -50,7 +50,7 @@ export function mountWebhooks(root, app, initial, close) {
   async function refresh() { if (!await canLeave()) return; await run(async () => { dirty = false; await reload(); await drawEditor(); announce('Conexiones actualizadas.'); }); }
   function showSecret(value) {
     if (!value || !alive()) return;
-    const d = el('dialog', undefined, 'wh-dialog'); const secret = input(value, 'password'); secret.readOnly = true; secret.autocomplete = 'off'; secret.setAttribute('aria-label', 'Secreto de firma generado');
+    const d = el('dialog', undefined, 'wh-dialog'); d.setAttribute('aria-label', 'Guarda el secreto de firma'); const secret = input(value, 'password'); secret.readOnly = true; secret.autocomplete = 'off'; secret.setAttribute('aria-label', 'Secreto de firma generado');
     const row = el('div', undefined, 'wh-actions');
     const copy = el('button', 'Copiar secreto'); copy.type = 'button'; copy.onclick = async () => { try { await navigator.clipboard.writeText(secret.value); copy.textContent = 'Copiado'; } catch { copy.textContent = 'No se pudo copiar'; } };
     const done = el('button', 'He guardado el secreto', 'wh-primary'); done.type = 'button'; done.onclick = () => d.close();

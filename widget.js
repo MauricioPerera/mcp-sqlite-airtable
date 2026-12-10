@@ -1,3 +1,4 @@
+import {applyHostTheme} from './app-theme.js';
 import {mountUsers} from './scripts/user-admin-ui/users-ui.js';
 import {mountWebhooks} from './scripts/webhook-ui/webhooks-ui.js';
 import usersCss from './scripts/user-admin-ui/users.css';
@@ -27,6 +28,12 @@ let connected = false;
 let pendingFile = null;
 let lastDeepLink = null;
 let automaticRender=false;
+function resetContentMode(mode) {
+ root.classList.remove('ua-root','webhooks-admin','record-profile','typed-list','entry-form','trash-selection');
+ root.classList.add('agentbase-content');
+ if(mode)root.classList.add(mode);
+}
+
 const liveData=createLiveDataController({context:liveContext,isBusy:()=>busy,read:readLiveData,apply:applyLiveData,notice:liveNotice});
 window.addEventListener('pagehide',()=>liveData.stop());
 function liveContext(){
@@ -88,7 +95,7 @@ function catalogCard(title,description,badge,kind,action) {
   const right=el('span',undefined,'catalog-right');right.append(el('span',badge,'pill'),el('span','↗','arrow'));b.append(icon,body,right);return b;
 }
 function renderCatalog(data) {
-  root.classList.remove('record-profile','typed-list','entry-form');
+  resetContentMode();internalNavigation.setCurrent(null);
   catalog=data;state=null;previousListing=null;root.replaceChildren();header('Tus datos, a la vista','Explora tus tablas y abre las vistas guardadas de tu espacio.');
   const searchWrap=el('div',undefined,'search-wrap');const search=el('input'); search.type='search';search.placeholder='Buscar tablas o vistas';search.setAttribute('aria-label','Buscar tablas o vistas');searchWrap.append(el('span','⌕','search-icon'),search);root.append(searchWrap);
   const sections=el('div',undefined,'sections');root.append(sections);
@@ -106,6 +113,7 @@ function renderCatalog(data) {
   search.addEventListener('input',draw);draw();
 }
 function renderTable(data) {
+  internalNavigation.setDestination({savedViewId:data.savedViewId,viewId:data.viewId,table:data.physicalTable||data.table});
   root.classList.remove('record-profile','typed-list','entry-form');
   state=data;root.replaceChildren();const isView=Boolean(data.viewId||data.savedViewId||data.visualData);header(data.table,isView?`Vista ${label(data.visualization?.type||data.view?.type).toLowerCase()} · ${data.total} registros`:`${data.total} registros en esta tabla`,isView?'VISTA':'TABLA');
   const toolbar=el('div',undefined,'toolbar');const summary=el('div',undefined,'summary');summary.append(el('span','●','live-dot'),el('span',data.visualData?`${data.total} entradas en esta vista`:`${data.rows.length} registros en esta página`));
@@ -149,13 +157,13 @@ function renderTable(data) {
   const foot=el('footer',undefined,'footer');const from=data.rows.length?data.offset+1:0;foot.append(el('span',`${from}–${Math.min(data.offset+data.rows.length,data.total)} de ${data.total}`,'page-count'));const controls=el('div',undefined,'pager');const prev=button('←  Anterior','button-secondary',()=>load(Math.max(0,data.offset-data.limit)));const next=button('Siguiente  →','button-secondary',()=>load(data.offset+data.limit));prev.disabled=data.offset===0;next.disabled=data.offset+data.limit>=data.total;controls.append(prev,next);foot.append(controls);root.append(foot);
 }
 function render(data){
-  if(!data)return;
+  if(!data||data.saved&&data.view?.revision)return;
+  resetContentMode();
   if(data.mode==='webhooks'){openWebhooksAdmin(data);return;}
   if(data.mode==='trash-records'){state=null;trashUI.renderRecords(data);return;}
   if(Array.isArray(data.trash)){renderTrash(data);return;}
   trashUI.leave();
   root.classList.remove('record-profile','typed-list','entry-form');
-  if(data.saved&&data.view?.revision)return;
   if(data.entryForm){renderEntryForm(data.entryForm);return;}
   if(data.entrySaved){renderEntrySaved(data);return;}
   if(data.mode==='single'&&data.missing){state=data;root.replaceChildren();header('Entrada no disponible','La entrada fue eliminada o ya no pertenece a esta vista.','ENTRADA');root.append(button('Volver al listado','button-secondary',()=>previousListing?returnToCurrent(previousListing):loadTables()));if(!automaticRender)liveData.adopted();return;}
@@ -207,9 +215,9 @@ function processDeepLink() {
   try{const url=new URL(raw,'https://agentbase.invalid');if(url.origin!=='https://agentbase.invalid'||url.search||url.hash)throw new Error();const match=url.pathname.match(/^\/(tables|views)\/([A-Za-z0-9_-]{1,128})$/);if(!match)throw new Error();lastDeepLink=raw;if(match[1]==='tables')openTable(match[2]);else openView(match[2]);}catch{root.replaceChildren(el('p','El enlace no corresponde a una tabla o vista válida.','error'));}
 }
 app.addEventListener('toolinput',({arguments:args})=>{if(args?.file?.name&&args.file.resourceUri){pendingFile=args.file;void processFile();}});
-app.addEventListener('hostcontextchanged',()=>processDeepLink());
-app.ontoolresult=result=>{render(result.structuredContent);processDeepLink();};
-app.connect().then(()=>{connected=true;void internalNavigation.start().then(installAdminShortcuts);void processFile();processDeepLink();}).catch(()=>{root.replaceChildren(el('p','No se pudo conectar el explorador.','error'));});
+app.addEventListener('hostcontextchanged',()=>{applyHostTheme(app.getHostContext());processDeepLink();});
+app.ontoolresult=result=>{applyHostTheme(app.getHostContext());render(result.structuredContent);processDeepLink();};
+app.connect().then(()=>{applyHostTheme(app.getHostContext());connected=true;void internalNavigation.start().then(installAdminShortcuts);void processFile();processDeepLink();}).catch(()=>{root.replaceChildren(el('p','No se pudo conectar el explorador.','error'));});
 
 function renderTrash(data) {state=null;trashUI.renderList(data);}
 
@@ -281,6 +289,7 @@ async function draftListDesign(data){
  try{await extensions.message.send({role:'user',content:[{type:'text',text:`Quiero personalizar el listado de ${data.table} (tabla física ${data.physicalTable||data.table}${data.viewId?', vista '+data.viewId:''}). Consulta list_ui_get y guarda los cambios con list_ui_configure, sin modificar datos, la definición de vistas guardadas ni el diseño single. También puedes ajustar búsqueda, filtros y orden mediante queryControls y visualizaciones con visualization (kanban, bar, donut, calendar). Si es una vista guardada usa saved_view_get y saved_view_update con visualization y expectedRevision para cambiar solo esa vista. Mis cambios: `}],_meta:{'openai/message':{target:'active',send:false}}});}catch{root.append(el('p','No se pudo preparar la solicitud. Puedes pedírselo directamente a Dot.','error'));}
 }
 function renderSingle(data) {
+  internalNavigation.setDestination({savedViewId:data.savedViewId,viewId:data.viewId,table:data.physicalTable||data.table});
   state=data;root.replaceChildren();root.classList.add('record-profile');
   const presentation=data.presentation||{},layout=presentation.layout||{};
   root.dataset.accent=layout.accent||'teal';root.dataset.density=layout.density||'comfortable';
@@ -350,7 +359,7 @@ for(const [get,set] of [
 ]){const draw=get();set((...args)=>{const result=draw(...args);if(!automaticRender)liveData.adopted();return result;});}
 
 function panelStyle(id,css){if(document.getElementById(id))return;const style=document.createElement('style');style.id=id;style.textContent=css;document.head.append(style);}
-function openWebhooksAdmin(data){const previousClass=root.className;state={webhooksAdmin:true};panelStyle('agentbase-webhooks-css',webhooksCss);root.className='webhooks-admin';mountWebhooks(root,app,data,()=>{root.className=previousClass;void loadTables();});}
+function openWebhooksAdmin(data){resetContentMode('webhooks-admin');internalNavigation.setCurrent('admin:webhooks');state={webhooksAdmin:true};panelStyle('agentbase-webhooks-css',webhooksCss);mountWebhooks(root,app,data,()=>{void loadTables();});}
 async function installAdminShortcuts(){
  try{
   const response=await app.callServerTool({name:'auth_whoami',arguments:{}}),p=response.structuredContent?.principal,perms=p?.permissions;
@@ -361,9 +370,14 @@ async function installAdminShortcuts(){
    const shortcut=button(title,'internal-nav-item',async()=>{try{
     const r=await app.callServerTool({name:tool,arguments:{}});if(r.isError)throw new Error('No tienes permiso para gestionar esta sección.');
     if(kind==='webhooks'){openWebhooksAdmin(r.structuredContent);return;}
-    const previousClass=root.className;state={usersAdmin:true};panelStyle('agentbase-users-css','@scope (.ua-root){'+usersCss+'}');mount(root,app,r.structuredContent,()=>{root.className=previousClass;void loadTables();});
+    // Ordinary selectors inside @scope exclude its root; anchor the standalone root rules explicitly.
+    resetContentMode('ua-root');internalNavigation.setCurrent('admin:users');state={usersAdmin:true};panelStyle('agentbase-users-css','@scope (.ua-root){'+usersCss.replace(/:root|\.ua-root\b/g,':scope')+':scope{color-scheme:inherit}}');mount(root,app,r.structuredContent,()=>{void loadTables();});
    }catch(e){root.replaceChildren(el('p',e.message,'error'));}});
-   shortcut.dataset.adminShortcut=kind;shortcut.title=title;shortcut.setAttribute('aria-label',title);sidebar.append(shortcut);
+   shortcut.replaceChildren();
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 20 20');svg.setAttribute('aria-hidden','true');svg.classList.add('internal-nav-icon');
+    const path=document.createElementNS(svg.namespaceURI,'path');path.setAttribute('d',kind==='users'?'M13 6a3 3 0 1 1-6 0 3 3 0 0 1 6 0M4 18v-2a6 6 0 0 1 12 0v2':'M8 5H5a3 3 0 0 0 0 6h3M12 9h3a3 3 0 0 1 0 6h-3M7 13l6-6');path.setAttribute('fill','none');path.setAttribute('stroke','currentColor');path.setAttribute('stroke-width','1.4');path.setAttribute('stroke-linecap','round');svg.append(path);
+    shortcut.append(svg,el('span',title));shortcut.dataset.navigationKey='admin:'+kind;
+    shortcut.dataset.adminShortcut=kind;shortcut.title=title;shortcut.setAttribute('aria-label',title);sidebar.append(shortcut);
   }
  }catch{}
 }

@@ -5,7 +5,7 @@ Generado desde src y discovery MCP real en dos bases SQLite aisladas. Sin datos 
 | Superficie | Node | Worker |
 |---|---|---|
 | tools | 166 | 72 |
-| resources | 74 | 10 |
+| resources | 78 | 10 |
 | templates | 9 | 8 |
 | tables | 45 | 23 |
 
@@ -325,6 +325,8 @@ Generado desde src y discovery MCP real en dos bases SQLite aisladas. Sin datos 
 - `ui://agentbase/table-v32.html`
 - `ui://agentbase/table-v33.html`
 - `ui://agentbase/table-v34.html`
+- `ui://agentbase/table-v35.html`
+- `ui://agentbase/table-v36.html`
 - `ui://agentbase/table-v4.html`
 - `ui://agentbase/table-v5.html`
 - `ui://agentbase/table-v6.html`
@@ -335,10 +337,12 @@ Generado desde src y discovery MCP real en dos bases SQLite aisladas. Sin datos 
 - `ui://agentbase/trash-thread-v1.html`
 - `ui://agentbase/trash-widget-v1.html`
 - `ui://agentbase/users-v1.html`
+- `ui://agentbase/users-v2.html`
 - `ui://agentbase/webhooks-v1.html`
 - `ui://agentbase/webhooks-v2.html`
 - `ui://agentbase/webhooks-v3.html`
 - `ui://agentbase/webhooks-v4.html`
+- `ui://agentbase/webhooks-v5.html`
 
 ## node: templates
 

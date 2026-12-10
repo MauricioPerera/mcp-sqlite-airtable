@@ -2,7 +2,7 @@ export function createInternalNavigation({root,app,el,button,open,home,onData=()
  const shell=el('div',undefined,'agentbase-shell');const aside=el('aside',undefined,'agentbase-sidebar');aside.setAttribute('aria-label','Navegación de AgentBase');
  root.before(shell);shell.append(aside,root);root.classList.add('agentbase-content');
  const brand=el('div','AgentBase','internal-brand');const status=el('p','Conectando navegación…','navigation-connection');status.setAttribute('role','status');
- const nav=el('nav');nav.setAttribute('aria-label','Vistas y accesos');const browse=button('Todos los datos','internal-nav-home',()=>{selected=null;home();});
+ const nav=el('nav');nav.setAttribute('aria-label','Vistas y accesos');const browse=button('Todos los datos','internal-nav-home',()=>{setCurrent(null);home();});
  aside.append(brand,browse,status,nav);
  const narrow=window.matchMedia('(max-width:700px)');
  const edge=button('','navigation-edge',()=>setCollapsed(shell.dataset.navigationCollapsed!=='true',true));
@@ -19,17 +19,27 @@ export function createInternalNavigation({root,app,el,button,open,home,onData=()
  }
  function restoreNavigation(){let choice=null;try{choice=localStorage.getItem(preferenceKey());}catch{}setCollapsed(choice==='true'?true:choice==='false'?false:narrow.matches);}
  narrow.addEventListener('change',restoreNavigation);restoreNavigation();
- let stream=null,stopped=false,opening=false,retry=null,attempt=0,updates=0,selected=null,lastData=null;
+ let stream=null,stopped=false,opening=false,retry=null,attempt=0,updates=0,selected=null,lastData=null,activeDestination=null;
  function icon(name,paths){const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 20 20');svg.setAttribute('aria-hidden','true');svg.classList.add('internal-nav-icon');const path=document.createElementNS(svg.namespaceURI,'path');path.setAttribute('d',paths[name]||paths.table);path.setAttribute('fill','none');path.setAttribute('stroke','currentColor');path.setAttribute('stroke-width','1.33');path.setAttribute('stroke-linecap','round');path.setAttribute('stroke-linejoin','round');svg.append(path);return svg;}
+ function markCurrent(key){selected=key;browse.setAttribute('aria-current',key===null?'page':'false');for(const node of aside.querySelectorAll('[data-navigation-key]'))node.setAttribute('aria-current',node.dataset.navigationKey===key?'page':'false');}
+ function setCurrent(key){activeDestination=null;markCurrent(key);}
+ function setDestination(destination){
+  activeDestination=destination;
+  const destinationKey=value=>value?.savedViewId?'saved:'+value.savedViewId:value?.viewId?'view:'+value.viewId:value?.table?'table:'+value.table:null;
+  const represented=new Set((lastData?.menus||[]).map(m=>m.destination.savedViewId).filter(Boolean));
+  const entries=[...(lastData?.menus||[]).map(m=>[m.slug,m.destination]),...(lastData?.views||[]).filter(v=>!represented.has(v.id)).map(v=>[v.id,v.destination]),...(lastData?.tables||[]).map(t=>['table:'+t.name,t.destination])];
+  const matches=entries.filter(([,target])=>destinationKey(target)===destinationKey(destination));
+  markCurrent(matches.find(([key])=>key===selected)?.[0]??matches[0]?.[0]??destination.savedViewId??destination.viewId??('table:'+destination.table));
+ }
  function draw(data){lastData=data;nav.replaceChildren();
-  function item(title,key,destination,kind){const b=button('','internal-nav-item',()=>{selected=key;draw(lastData);open(destination);});b.title=title;b.setAttribute('aria-label',title);b.dataset.navigationKey=key;b.setAttribute('aria-current',selected===key?'page':'false');b.append(icon(kind,data.icons),el('span',title));return b;}
+  function item(title,key,destination,kind){const b=button('','internal-nav-item',()=>{setCurrent(key);open(destination);});b.title=title;b.setAttribute('aria-label',title);b.dataset.navigationKey=key;b.setAttribute('aria-current',selected===key?'page':'false');b.append(icon(kind,data.icons),el('span',title));return b;}
   nav.append(el('h2','Accesos'));
   if(!data.menus.length)nav.append(el('p','Publica un acceso desde una vista guardada.','navigation-empty'));
   for(const m of data.menus)nav.append(item(m.title,m.slug,m.destination,m.icon));
   const represented=new Set(data.menus.map(m=>m.destination.savedViewId).filter(Boolean));
   const views=data.views.filter(v=>!represented.has(v.id));
   if(views.length){nav.append(el('h2','Vistas guardadas'));for(const v of views)nav.append(item(v.name,v.id,v.destination,'bookmark'));}
-  const tables=el('details',undefined,'internal-tables');const summary=el('summary');summary.title='Tablas';summary.setAttribute('aria-label','Tablas');summary.append(icon('table',data.icons),el('span','Tablas'));tables.append(summary);for(const t of data.tables)tables.append(item(t.name,'table:'+t.name,t.destination,'table'));nav.append(tables);
+  const tables=el('details',undefined,'internal-tables');const summary=el('summary');summary.title='Tablas';summary.setAttribute('aria-label','Tablas');summary.append(icon('table',data.icons),el('span','Tablas'));tables.append(summary);for(const t of data.tables)tables.append(item(t.name,'table:'+t.name,t.destination,'table'));nav.append(tables);if(activeDestination)setDestination(activeDestination);else markCurrent(selected);
  }
  function disconnected(){stream?.close();stream=null;if(stopped)return;status.textContent='Reconectando navegación…';if(!retry)retry=setTimeout(()=>{retry=null;void connect();},Math.min(30_000,1000*2**Math.min(attempt++,5)));}
  async function connect(){if(stopped||opening)return;opening=true;try{
@@ -45,5 +55,5 @@ export function createInternalNavigation({root,app,el,button,open,home,onData=()
   stream.onerror=disconnected;
  }catch{disconnected();}finally{opening=false;}}
  function stop(){stopped=true;stream?.close();clearTimeout(retry);retry=null;}
- window.addEventListener('pagehide',stop);return {start:connect,stop};
+ setCurrent(null);window.addEventListener('pagehide',stop);return {start:connect,stop,setCurrent,setDestination};
 }

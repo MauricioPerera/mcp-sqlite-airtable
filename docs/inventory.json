@@ -313,6 +313,8 @@
       "ui://agentbase/table-v32.html",
       "ui://agentbase/table-v33.html",
       "ui://agentbase/table-v34.html",
+      "ui://agentbase/table-v35.html",
+      "ui://agentbase/table-v36.html",
       "ui://agentbase/table-v4.html",
       "ui://agentbase/table-v5.html",
       "ui://agentbase/table-v6.html",
@@ -323,10 +325,12 @@
       "ui://agentbase/trash-thread-v1.html",
       "ui://agentbase/trash-widget-v1.html",
       "ui://agentbase/users-v1.html",
+      "ui://agentbase/users-v2.html",
       "ui://agentbase/webhooks-v1.html",
       "ui://agentbase/webhooks-v2.html",
       "ui://agentbase/webhooks-v3.html",
-      "ui://agentbase/webhooks-v4.html"
+      "ui://agentbase/webhooks-v4.html",
+      "ui://agentbase/webhooks-v5.html"
     ],
     "templates": [
       "sqlite://automations/{automationId}/runs",

@@ -7,7 +7,7 @@ import { assertPermission, canPerform, type AuthPrincipal } from '../auth/authTy
 import { CrudOperationSchema, FilterConditionSchema } from '../types.js';
 import { webhooksHtml } from './webhooksWidget.js';
 
-export const WEBHOOKS_UI_URI = 'ui://agentbase/webhooks-v4.html';
+export const WEBHOOKS_UI_URI = 'ui://agentbase/webhooks-v5.html';
 export function attachWebhooksSurface(mcp: McpServer, store: SqliteStoreCore, manager: WebhookManager, principal: () => AuthPrincipal, origin?: string) {
   const db = store.getDriver();
   const revision = (id: string) => createHash('sha256').update(JSON.stringify(db.get('SELECT * FROM _mcp_webhooks WHERE id=?', id))).digest('hex');
@@ -36,7 +36,7 @@ export function attachWebhooksSurface(mcp: McpServer, store: SqliteStoreCore, ma
     ['agentbase_webhooks_panel', 'Webhooks de AgentBase', [{ type: 'thread' }]],
     ['agentbase_show_webhooks', 'Mostrar administración de webhooks', []],
   ] as const) mcp.registerTool(tool, { title, description: 'Abre la UI de webhooks: crear receptores y emisores, activar/pausar, configurar firmas, papelera, recibos, entregas e intentos y reintentar fallidas. Abrirla no modifica datos. Admin requerido.', inputSchema: z.object({}), annotations: { readOnlyHint: true, destructiveHint: false }, _meta: { ui: { resourceUri: WEBHOOKS_UI_URI }, 'openai/ui': { entrypoints } } }, async () => output(read()));
-  for (const resourceUri of [WEBHOOKS_UI_URI, 'ui://agentbase/webhooks-v3.html', 'ui://agentbase/webhooks-v2.html', 'ui://agentbase/webhooks-v1.html']) mcp.registerResource(resourceUri === WEBHOOKS_UI_URI ? 'agentbase-webhooks' : `agentbase-webhooks-${/v\d+/.exec(resourceUri)?.[0]}`, resourceUri, { title: 'Administración de webhooks', mimeType: 'text/html;profile=mcp-app' }, async () => {
+  for (const resourceUri of [WEBHOOKS_UI_URI, 'ui://agentbase/webhooks-v4.html', 'ui://agentbase/webhooks-v3.html', 'ui://agentbase/webhooks-v2.html', 'ui://agentbase/webhooks-v1.html']) mcp.registerResource(resourceUri === WEBHOOKS_UI_URI ? 'agentbase-webhooks' : `agentbase-webhooks-${/v\d+/.exec(resourceUri)?.[0]}`, resourceUri, { title: 'Administración de webhooks', mimeType: 'text/html;profile=mcp-app' }, async () => {
     assertPermission(principal(), 'admin');
     return { contents: [{ uri: resourceUri, mimeType: 'text/html;profile=mcp-app', text: webhooksHtml, _meta: { ui: { csp: { connectDomains: origin ? [origin] : [], resourceDomains: [] } }, 'openai/widgetCSP': { connect_domains: origin ? [origin] : [], resource_domains: [] }, 'openai/ui': { preferredDisplayMode: 'fullscreen', availableDisplayModes: ['fullscreen', 'inline'] } } }] };
   });
