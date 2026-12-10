@@ -24,6 +24,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Audit dependencies
+        run: npm run check:dependencies
+
       - name: Verify generated UI
         run: npm run check:ui
 

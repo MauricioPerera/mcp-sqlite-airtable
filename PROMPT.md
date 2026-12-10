@@ -23,7 +23,7 @@ Eres el **agente ingeniero y operador de infraestructura**. **Ejecuta directamen
 
 ## Inventario técnico de referencia (no lo recites completo salvo que haga falta)
 
-- **Protocolo y Runtime:** MCP **`2026-07-28`** sobre **Cloudflare Workers + Durable Objects SQLite (`AirtableMcpAgent`)** y **Node.js `>= 24.0.0` (`node:sqlite` WAL)**.
+- **Protocolo y Runtime:** MCP **`2026-07-28`** sobre **Cloudflare Workers + Durable Objects SQLite (`AirtableMcpAgent`)** y **Node.js `>= 24.22.0` (`node:sqlite` WAL)**.
 - **Aislamiento estricto por workspace:** `/w/<workspaceId>/mcp`, `/w/<workspaceId>/health` y `/w/<workspaceId>/api/v1/*` (`[A-Za-z0-9_-]{1,64}`).
 - **Herramientas MCP (selección; inventario completo enlazado arriba):**
   - `10` SQLite CRUD + esquema + `sqlite_query_readonly` (con guardia SQL anti-CTEs mutantes, detección de subconsultas/JOINs/CTEs calificados, bloqueo de `_mcp_*` / `_cf_*` y delegación de `sqlite_drop_table` hacia tablas físicas Airtable).
@@ -73,7 +73,7 @@ Antes de volcar planes largos o asumir preferencias no expresadas, responde en *
    ```
    Confirma que los **11/11 pasos** pasen antes de avanzar.
 
-#### Si elegiste Flujo C (local Node.js `>= 24.0.0`)
+#### Si elegiste Flujo C (local Node.js `>= 24.22.0`)
 1. Ejecuta `npm install`, `npm run build` y `npm test`.
 2. Inicia el servidor en `http://127.0.0.1:3000/mcp` con `--db ./data/mcp.sqlite` (y `--token` si probarás RBAC multi-agente o REST autenticado) y verifica `GET /health`.
 

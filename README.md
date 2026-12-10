@@ -2,6 +2,8 @@
 
 > Estado vigente: [arquitectura](docs/ARCHITECTURE.md), [inventario generado](docs/INVENTORY.md) y [correcciones EGM](docs/EGM-REMEDIATION.md). Los recuentos y verificaciones de versiones anteriores no sustituyen el discovery actual. Node dispone de webhooks durables y MCP Apps; Worker expone el subconjunto de adaptadores implementados.
 
+La corrección de las alertas npm está documentada en [seguridad de dependencias](docs/DEPENDENCY-REMEDIATION-2026-12-10.md).
+
 La implementación desplegada y probada con Dot está documentada en [verificación del VPS y Dot](docs/DEPLOYMENT-VERIFICATION-2026-12-09.md). Incluye papelera con restauración selectiva, formularios y vistas MCP Apps, webhooks durables y actualización de la UI por eventos.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/MauricioPerera/mcp-sqlite-airtable)
@@ -45,7 +47,7 @@ Funciona como una **alternativa *headless* y web HTMX a Airtable orientada a age
 
 ## Requisitos
 
-- **Modo local (Node.js):** **Node.js `>= 24.0.0`** (usa `node:sqlite` integrado, sin compilación nativa de terceros).
+- **Modo local (Node.js):** **Node.js `>= 24.22.0`** (usa `node:sqlite` integrado, sin compilación nativa de terceros).
 - **Modo Cloudflare Workers (opcional):**
   - Cuenta de Cloudflare con **Durable Objects con almacenamiento SQLite** habilitado (binding `AIRTABLE_MCP` → clase `AirtableMcpAgent`, definido en [wrangler.jsonc](wrangler.jsonc) para **Deploy to Cloudflare** / Workers Builds y en [cloudflare.config.ts](cloudflare.config.ts) para `cf` CLI).
   - Para despliegue desde tu máquina: CLI oficial `cf` **`>= 1.0.0-rc.7`** (`cf auth login`), `npx wrangler deploy`, o el asistente visual `npm run cf:setup`.
