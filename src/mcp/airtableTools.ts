@@ -1,3 +1,5 @@
+import { attachRelationsTools } from './relationsTools.js';
+import { publicAutomationValue, publicAutomationJson } from '../airtable/publicAutomation.js';
 import * as z from 'zod/v4';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
 import { FilterConditionSchema, OrderBySchema } from '../types.js';
@@ -31,11 +33,12 @@ import {
 import type { UiStore } from '../ui/uiStore.js';
 
 function jsonResult<T extends Record<string, unknown>>(output: T) {
+  output=publicAutomationValue(output);
   return {
     content: [
       {
         type: 'text' as const,
-        text: JSON.stringify(output, null, 2),
+        text: publicAutomationJson(output, null, 2),
       },
     ],
     structuredContent: output,
@@ -49,9 +52,8 @@ function assertExpandLinksPermission(
   table: string,
   expandLinks?: boolean,
 ): void {
-  if (!expandLinks) return;
-  for (const targetTable of airtable.getLinkTargetTables(baseId, table)) {
-    assertPermission(principal, 'read', { baseId, table: targetTable });
+  for (const target of airtable.getLinkTargets(baseId, table, Boolean(expandLinks))) {
+    assertPermission(principal, 'read', target);
   }
 }
 
@@ -66,6 +68,7 @@ export function attachAirtableSurface(
   getPrincipal: () => AuthPrincipal = () => ROOT_ADMIN_PRINCIPAL,
   surfaceOptions?: AttachAirtableSurfaceOptions,
 ): void {
+  attachRelationsTools(mcp,airtable,getPrincipal);
   // =========================================================================
   // Recursos Airtable Headless (observables vía subscriptions/listen)
   // =========================================================================
@@ -88,7 +91,7 @@ export function attachAirtableSurface(
           {
             uri: uri.href,
             mimeType: 'application/json',
-            text: JSON.stringify({ bases: visibleBases }, null, 2),
+            text: publicAutomationJson({ bases: visibleBases }, null, 2),
           },
         ],
       };
@@ -137,7 +140,7 @@ export function attachAirtableSurface(
           {
             uri: uri.href,
             mimeType: 'application/json',
-            text: JSON.stringify(
+            text: publicAutomationJson(
               {
                 base: schema.base,
                 tables: visibleTables,
@@ -171,7 +174,7 @@ export function attachAirtableSurface(
           {
             uri: uri.href,
             mimeType: 'application/json',
-            text: JSON.stringify({ views: visibleViews }, null, 2),
+            text: publicAutomationJson({ views: visibleViews }, null, 2),
           },
         ],
       };
@@ -218,7 +221,7 @@ export function attachAirtableSurface(
           {
             uri: uri.href,
             mimeType: 'application/json',
-            text: JSON.stringify(result, null, 2),
+            text: publicAutomationJson(result, null, 2),
           },
         ],
       };
@@ -243,7 +246,7 @@ export function attachAirtableSurface(
           {
             uri: uri.href,
             mimeType: 'application/json',
-            text: JSON.stringify({ automations: visible }, null, 2),
+            text: publicAutomationJson({ automations: visible }, null, 2),
           },
         ],
       };
@@ -287,7 +290,7 @@ export function attachAirtableSurface(
           {
             uri: uri.href,
             mimeType: 'application/json',
-            text: JSON.stringify(
+            text: publicAutomationJson(
               {
                 automation,
                 runs: airtable.automations.listRuns(automationId, 100),
@@ -322,7 +325,7 @@ export function attachAirtableSurface(
           {
             uri: uri.href,
             mimeType: 'application/json',
-            text: JSON.stringify(
+            text: publicAutomationJson(
               {
                 baseId,
                 table,
@@ -425,6 +428,7 @@ export function attachAirtableSurface(
   mcp.registerTool(
     'at_delete_base',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Eliminar Base Lógica',
       description: 'Elimina una Base lógica (excepto "default") junto con sus tablas y metadatos.',
       inputSchema: z.object({
@@ -523,6 +527,7 @@ export function attachAirtableSurface(
   mcp.registerTool(
     'at_delete_field',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Eliminar Campo de Tabla',
       description: 'Elimina un campo físico o virtual de una tabla.',
       inputSchema: z.object({
@@ -548,6 +553,7 @@ export function attachAirtableSurface(
   mcp.registerTool(
     'at_delete_table',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Eliminar Tabla Rica (Airtable)',
       description:
         'Elimina una tabla Airtable y sus metadatos en cascada (campos, vistas, comentarios y páginas UI asociadas).',
@@ -682,6 +688,7 @@ export function attachAirtableSurface(
   mcp.registerTool(
     'at_delete_record',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Eliminar Registro Rico',
       description: 'Elimina un registro por ID y emite eventos correspondientes.',
       inputSchema: z.object({
@@ -944,6 +951,7 @@ export function attachAirtableSurface(
   mcp.registerTool(
     'at_delete_comment',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Eliminar Comentario',
       description: 'Elimina un comentario por su ID y notifica a los suscriptores.',
       inputSchema: z.object({
@@ -1111,6 +1119,7 @@ export function attachAirtableSurface(
   mcp.registerTool(
     'at_delete_view',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Eliminar Vista',
       description: 'Elimina una vista guardada.',
       inputSchema: z.object({
@@ -1258,6 +1267,7 @@ export function attachAirtableSurface(
   mcp.registerTool(
     'at_delete_automation',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Eliminar Automatización',
       description: 'Elimina una automatización.',
       inputSchema: z.object({
@@ -1326,7 +1336,7 @@ export function attachAirtableSurface(
         {
           uri: uri.href,
           mimeType: 'application/json',
-          text: JSON.stringify({ templates: listBaseTemplates() }, null, 2),
+          text: publicAutomationJson({ templates: listBaseTemplates() }, null, 2),
         },
       ],
     }),

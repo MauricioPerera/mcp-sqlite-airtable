@@ -1,4 +1,9 @@
+import {getWebhookOutbox} from '../events/webhookOutbox.js';
+import {getChat,CHAT_EVENT} from '../chat/chatManager.js';
+import {CHAT_CATALOG} from './chatTools.js';
 import { createHash } from 'node:crypto';
+import { isVaultReference } from '../vault/vaultClient.js';
+import { canPerform } from '../auth/authTypes.js';
 import * as z from 'zod/v4';
 import type { McpServer } from '@modelcontextprotocol/server';
 import {
@@ -33,10 +38,12 @@ const EventNameSchema = z.enum([
   'sqlite.record.updated',
   'sqlite.record.deleted',
   'sqlite.record.changed',
+  'agentbase.chat.message',
 ]);
 
 const EventArgumentsSchema = z
   .object({
+    channelId:z.string().min(1).optional(),
     baseId: z.string().min(1).optional(),
     table: z.string().min(1).default('*'),
     operations: z.array(CrudOperationSchema).optional(),
@@ -275,8 +282,8 @@ export function attachEventsExtension(
       assertPermission(getPrincipal(), 'events');
       return {
         resultType: 'complete',
-        eventTypes: EVENT_CATALOG,
-        events: EVENT_CATALOG,
+        eventTypes: [...EVENT_CATALOG.map(event=>hub.supportsManagedWebhooks?event:{...event,delivery:[],supportedModes:event.supportedModes.filter(mode=>mode!=='webhook')}),...(hub.supportsManagedWebhooks?[CHAT_CATALOG]:[])],
+        events: [...EVENT_CATALOG.map(event=>hub.supportsManagedWebhooks?event:{...event,delivery:[],supportedModes:event.supportedModes.filter(mode=>mode!=='webhook')}),...(hub.supportsManagedWebhooks?[CHAT_CATALOG]:[])],
       };
     },
   );
@@ -285,6 +292,7 @@ export function attachEventsExtension(
     'events/poll',
     { params: EventsPollParamsSchema },
     async (params) => {
+      if(params.name===CHAT_EVENT){if(!hub.supportsManagedWebhooks)throw new Error('Chat requiere Node.');throw new Error('Usa la suscripción webhook nativa del chat; no polling.');}
       const p = getPrincipal();
       const args = params.arguments ?? { table: '*' };
       const targetTable = resolvePhysicalEventTable(args);
@@ -305,6 +313,7 @@ export function attachEventsExtension(
 
       const operations = resolveOperations(params.name, args.operations);
       const polled = store.pollEvents({
+        principal:p,
         subscriptionId: params.subscriptionId,
         table: targetTable,
         operations,
@@ -317,16 +326,14 @@ export function attachEventsExtension(
       });
 
       const visibleOccurrences = polled.occurrences.filter((occ) =>
-        canReadPhysicalTable(p, occ.data.table),
+        canReadPhysicalTable(p, occ.data.table) && canPerform(p, 'events', {physicalTable:occ.data.table}),
       );
-      const safeCursor =
-        visibleOccurrences.length > 0
-          ? visibleOccurrences[visibleOccurrences.length - 1].cursor
-          : (params.cursor ?? encodeCursor(0));
+      // The scan watermark must advance even through pages without visible matches.
+      const safeCursor = polled.cursor;
 
       return {
         resultType: 'complete',
-        events: visibleOccurrences,
+        events: visibleOccurrences.map(event=>store.presentEventOccurrence(event,{principal:p,subscriptionId:params.subscriptionId,table:targetTable,operations,filters:args.filters,changedFields:args.changedFields,matchTarget:args.matchTarget})),
         cursor: safeCursor,
         truncated: polled.truncated,
         hasMore: polled.hasMore,
@@ -340,6 +347,7 @@ export function attachEventsExtension(
     { params: EventsSubscribeParamsSchema },
     async (params) => {
       const p = getPrincipal();
+      if(params.name===CHAT_EVENT){if(!hub.supportsManagedWebhooks)throw new Error('Chat requiere Node.');if(!params.arguments?.channelId||params.delivery?.mode!=='webhook')throw new Error('Chat requiere channelId y webhook.');return getChat(store,hub).subscribe(p,{channelId:params.arguments.channelId,url:params.delivery.url,secret:params.delivery.secret??'',ttlMs:params.ttlMs??undefined,cursor:params.cursor});}
       const args = params.arguments ?? { table: '*' };
       const targetTable = resolvePhysicalEventTable(args);
       if (targetTable !== '*') {
@@ -361,9 +369,11 @@ export function attachEventsExtension(
               allowPrivate: hub.allowPrivateWebhooks,
             }).toString()
           : undefined;
+      if(webhookUrl&&!hub.supportsManagedWebhooks)throw new Error('El runtime Worker admite eventos por stream/recurso; los webhooks requieren Node.');
       const webhookSecret =
         params.delivery?.mode === 'webhook' ? params.delivery.secret : undefined;
 
+      if (isVaultReference(webhookSecret)) throw new Error('Las referencias internas requieren las herramientas dedicadas de vault.');
       if (webhookSecret && webhookSecret.startsWith('whsec_') && !isStandardWebhookSecret(webhookSecret)) {
         throw new Error('Secreto de webhook inválido (formato whsec_ incorrecto).');
       }
@@ -394,12 +404,30 @@ export function attachEventsExtension(
       const ttlMs =
         params.ttlMs !== undefined && params.ttlMs !== null
           ? params.ttlMs
-          : useStandardWebhookChallenge
+          : useStandardWebhookChallenge && targetTable !== 'agentbase_alerts'
             ? 24 * 60 * 60 * 1000
             : undefined;
 
-      const sub = store.createSubscription({
+      const fresh=store.currentPrincipal(p);
+      if(!fresh)throw new Error('La credencial fue revocada durante la verificación.');
+      assertPermission(fresh,'events',targetTable==='*'?undefined:{physicalTable:targetTable});
+      if(targetTable!=='*')assertPermission(fresh,'read',{physicalTable:targetTable});
+      else if(!hasUnrestrictedTableScope(fresh,['events','read']))throw new Error('El alcance global fue revocado.');
+      const scope={principal:fresh,table:targetTable,operations,filters:args.filters,changedFields:args.changedFields,matchTarget:args.matchTarget};
+      const replayable=targetTable!=='agentbase_alerts';
+      const requestedSeq=replayable&&params.cursor?store.decodeEventCursor(params.cursor,scope):undefined;
+      const latestSeq=store.getLatestSeq();
+      if(requestedSeq!==undefined&&requestedSeq>latestSeq)throw new Error('Cursor de eventos fuera del histórico disponible.');
+      const earliest=store.getDriver().get<{seq:number|null}>('SELECT MIN(seq) seq FROM _mcp_events')?.seq;
+      const truncated=requestedSeq!==undefined&&earliest!=null&&requestedSeq<earliest-1;
+      const resumeFrom=requestedSeq===undefined?undefined:Math.max(requestedSeq,earliest==null?0:earliest-1);
+      const outbox=webhookUrl?getWebhookOutbox(store):undefined;
+      if(webhookUrl&&resumeFrom!==undefined&&!outbox)throw new Error('Este runtime no dispone de replay durable para callbacks.');
+      const sub=store.withTransaction(()=>{
+        const sub = store.createSubscription({
         id: deterministicId,
+        ownerId: p.id,
+        authorizationId:p.authorizationId,
         name: params.subscriptionName,
         table: targetTable,
         operations,
@@ -409,7 +437,13 @@ export function attachEventsExtension(
         webhookUrl,
         webhookSecret,
         ttlMs,
+        startFromSeq:resumeFrom,
       });
+
+        if(outbox&&resumeFrom!==undefined)outbox.replay(sub,resumeFrom,fresh);
+        return sub;
+      });
+      outbox?.configurationChanged();
 
       hub.notifyResourcesListChanged();
 
@@ -418,8 +452,8 @@ export function attachEventsExtension(
         id: sub.id,
         resourceUri: sub.resourceUri,
         ...(sub.expiresAt ? { refreshBefore: sub.expiresAt } : {}),
-        cursor: params.cursor ?? encodeCursor(sub.lastSeq),
-        truncated: false,
+        cursor: replayable?store.encodeEventCursor(resumeFrom??sub.lastSeq,scope):null,
+        truncated,
       };
     },
   );
@@ -429,6 +463,8 @@ export function attachEventsExtension(
     { params: EventsUnsubscribeParamsSchema },
     async (params) => {
       const p = getPrincipal();
+      if('id' in params&&params.id.startsWith('chat_sub_')){if(!hub.supportsManagedWebhooks)throw new Error('Chat requiere Node.');return getChat(store,hub).unsubscribe(p,params.id);}
+      if('name' in params&&params.name===CHAT_EVENT)throw new Error('Desuscribe chat mediante su id.');
       let subId: string;
       if ('id' in params) {
         subId = params.id;
@@ -450,6 +486,7 @@ export function attachEventsExtension(
       }
 
       const sub = store.getSubscription(subId);
+      if(sub?.ownerId&&sub.ownerId!==p.id&&!p.isRootAdmin)throw new Error('La suscripción pertenece a otra identidad.');
       if (sub && sub.table !== '*') {
         assertPermission(p, 'events', { physicalTable: sub.table });
       } else {
@@ -470,7 +507,12 @@ export function attachEventsExtension(
     'events/stream',
     { params: EventsStreamParamsSchema },
     async (params, ctx) => {
+      if(params.name===CHAT_EVENT)throw new Error('Usa la suscripción webhook nativa del chat; no polling.');
       const p = getPrincipal();
+      const canReceive = (table:string) => {
+        const current=store.currentPrincipal(p);
+        return !!current && store.isPrincipalScopeCurrent(p) && canPerform(current,'read',{physicalTable:table}) && canPerform(current,'events',{physicalTable:table});
+      };
       const args = params.arguments ?? { table: '*' };
       const targetTable = resolvePhysicalEventTable(args);
       if (targetTable !== '*') {
@@ -486,10 +528,17 @@ export function attachEventsExtension(
         method: string,
         notifParams: Record<string, unknown>,
       ) => {
+        const current=store.currentPrincipal(p);
+        if (!current || !store.isPrincipalScopeCurrent(p) || !canPerform(current,'events',targetTable==='*'?undefined:{physicalTable:targetTable})) {
+          abortStream?.(); throw new Error('Credencial revocada o permiso de eventos retirado.');
+        }
+        const event=notifParams.event as EventOccurrence|undefined;
+        if(event && !canReceive(event.data.table)) return;
         await ctx.mcpReq.notify({
           method,
           params: {
             ...notifParams,
+            ...(event?{event:store.presentEventOccurrence(event,{principal:p,table:targetTable,operations,filters:args.filters,changedFields:args.changedFields,matchTarget:args.matchTarget})}:{}),
             _meta: {
               'io.modelcontextprotocol/subscriptionId': subscriptionId,
             },
@@ -501,50 +550,55 @@ export function attachEventsExtension(
       // so concurrent mutations during async yields are never missed.
       let replaying = true;
       const pendingLive: EventOccurrence[] = [];
-      let lastQueuedSeq = params.cursor ? decodeCursor(params.cursor) : store.getLatestSeq();
+      let lastQueuedSeq = params.cursor ? store.decodeEventCursor(params.cursor,{principal:p,table:targetTable,operations,filters:args.filters,changedFields:args.changedFields,matchTarget:args.matchTarget}) : store.getLatestSeq();
       let lastDeliveredSeq = lastQueuedSeq;
-      let latestCursor = params.cursor ?? encodeCursor(lastDeliveredSeq);
+      let latestCursor = params.cursor ?? store.encodeEventCursor(lastDeliveredSeq,{principal:p,table:targetTable,operations,filters:args.filters,changedFields:args.changedFields,matchTarget:args.matchTarget});
 
-      let queuedCount = 0;
+      let queuedCount = 0,queuedBytes=0,pendingBytes=0;
+      const MAX_STREAM_BYTES=8*1024*1024;
       const MAX_QUEUED_STREAM_FRAMES = 200;
       let sendChain: Promise<void> = Promise.resolve();
       let abortStream!: () => void;
       let overflowed = false;
       let backlogHitLimit = false;
       let pendingOverflowed = false;
+      let authorizationLost=false;
 
       const enqueueLiveSend = (occurrence: EventOccurrence) => {
-        const occSeq = decodeCursor(occurrence.cursor);
-        if (occSeq <= lastQueuedSeq) {
+        if(!store.isPrincipalScopeCurrent(p)){authorizationLost=true;abortStream?.();return;}
+        const volatile=!!occurrence.volatile;
+        const size=Buffer.byteLength(JSON.stringify(occurrence));
+        const occSeq = volatile?lastQueuedSeq:decodeCursor(occurrence.cursor);
+        if (!volatile && occSeq <= lastQueuedSeq) {
           return;
         }
-        if (!canReadPhysicalTable(p, occurrence.data.table)) {
+        if (!canReceive(occurrence.data.table)) {
           lastQueuedSeq = occSeq;
           lastDeliveredSeq = Math.max(lastDeliveredSeq, occSeq);
           return;
         }
-        if (queuedCount >= MAX_QUEUED_STREAM_FRAMES) {
+        if (queuedCount >= MAX_QUEUED_STREAM_FRAMES || queuedBytes+size>MAX_STREAM_BYTES) {
           overflowed = true;
           abortStream?.();
           return;
         }
-        lastQueuedSeq = occSeq;
-        queuedCount++;
+        if(!volatile)lastQueuedSeq = occSeq;
+        queuedCount++;queuedBytes+=size;
         sendChain = sendChain
           .then(async () => {
-            await sendStreamNotification('notifications/events/event', {
+            await sendStreamNotification(volatile?'notifications/events/alert':'notifications/events/event', {
               event: occurrence,
             });
-            if (occSeq > lastDeliveredSeq) {
+            if (!volatile && occSeq > lastDeliveredSeq) {
               lastDeliveredSeq = occSeq;
-              latestCursor = occurrence.cursor;
+              latestCursor = store.presentEventOccurrence(occurrence,{principal:p,table:targetTable,operations,filters:args.filters,changedFields:args.changedFields,matchTarget:args.matchTarget}).cursor;
             }
           })
           .catch(() => {
             // Transport may have closed while delivering; latestCursor stays at last sent event
           })
           .finally(() => {
-            queuedCount = Math.max(0, queuedCount - 1);
+            queuedCount = Math.max(0, queuedCount - 1);queuedBytes=Math.max(0,queuedBytes-size);
           });
       };
 
@@ -557,9 +611,11 @@ export function attachEventsExtension(
           matchTarget: args.matchTarget ?? 'any',
         },
         (occurrence) => {
+          if(!store.isPrincipalScopeCurrent(p)){authorizationLost=true;abortStream?.();return;}
           if (replaying) {
-            if (pendingLive.length < 5_000) {
-              pendingLive.push(occurrence);
+            const size=Buffer.byteLength(JSON.stringify(occurrence));
+            if (pendingLive.length < 5_000 && pendingBytes+size<=MAX_STREAM_BYTES) {
+              pendingLive.push(occurrence);pendingBytes+=size;
             } else {
               pendingOverflowed = true;
             }
@@ -592,9 +648,11 @@ export function attachEventsExtension(
           let replayCursor = params.cursor;
           let replayed = 0;
 
-          while (!ctx.mcpReq.signal.aborted && replayed < MAX_REPLAY_EVENTS) {
+          let replayBatches=0;
+          while (!ctx.mcpReq.signal.aborted && replayed < MAX_REPLAY_EVENTS && replayBatches++<10) {
             const batchLimit = Math.min(200, MAX_REPLAY_EVENTS - replayed);
             const backlog = store.pollEvents({
+              principal:store.currentPrincipal(p)??p,
               table: targetTable,
               operations,
               filters: args.filters,
@@ -606,7 +664,7 @@ export function attachEventsExtension(
             for (const occurrence of backlog.occurrences) {
               replayed++;
               const occSeq = decodeCursor(occurrence.cursor);
-              if (canReadPhysicalTable(p, occurrence.data.table)) {
+              if (canReceive(occurrence.data.table)) {
                 await sendStreamNotification('notifications/events/event', {
                   event: occurrence,
                 });
@@ -616,13 +674,16 @@ export function attachEventsExtension(
               }
               if (occSeq > lastDeliveredSeq) {
                 lastDeliveredSeq = occSeq;
-                latestCursor = occurrence.cursor;
+                latestCursor = store.presentEventOccurrence(occurrence,{principal:p,table:targetTable,operations,filters:args.filters,changedFields:args.changedFields,matchTarget:args.matchTarget}).cursor;
               }
             }
-            if (!backlog.hasMore || backlog.occurrences.length === 0) {
+            latestCursor=backlog.cursor;
+            lastDeliveredSeq=store.decodeEventCursor(backlog.cursor,{principal:p,table:targetTable,operations,filters:args.filters,changedFields:args.changedFields,matchTarget:args.matchTarget});
+            lastQueuedSeq=Math.max(lastQueuedSeq,lastDeliveredSeq);
+            if (!backlog.hasMore || backlog.cursor === replayCursor) {
               break;
             }
-            if (replayed >= MAX_REPLAY_EVENTS) {
+            if (replayed >= MAX_REPLAY_EVENTS || replayBatches>=10) {
               backlogHitLimit = true;
               break;
             }
@@ -645,7 +706,7 @@ export function attachEventsExtension(
           if (ctx.mcpReq.signal.aborted) break;
           const occSeq = decodeCursor(occurrence.cursor);
           if (occSeq > lastQueuedSeq) {
-            if (canReadPhysicalTable(p, occurrence.data.table)) {
+            if (canReceive(occurrence.data.table)) {
               await sendStreamNotification('notifications/events/event', {
                 event: occurrence,
               });
@@ -653,7 +714,7 @@ export function attachEventsExtension(
             lastQueuedSeq = occSeq;
             if (occSeq > lastDeliveredSeq) {
               lastDeliveredSeq = occSeq;
-              latestCursor = occurrence.cursor;
+              latestCursor = store.presentEventOccurrence(occurrence,{principal:p,table:targetTable,operations,filters:args.filters,changedFields:args.changedFields,matchTarget:args.matchTarget}).cursor;
             }
           }
         }
@@ -675,6 +736,7 @@ export function attachEventsExtension(
           };
         }
 
+        if(authorizationLost||!store.isPrincipalScopeCurrent(p))return {resultType:'complete',cursor:latestCursor};
         await new Promise<void>((resolve) => {
           const finish = () => {
             cleanup();

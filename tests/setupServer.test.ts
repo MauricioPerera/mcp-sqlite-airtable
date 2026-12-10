@@ -142,6 +142,7 @@ describe('Interfaz local de configuración MCP_API_TOKEN (src/setup)', () => {
 
     const secret = 'prod_token_9876543210_zyxwvut_strong';
     const recordedSpecs: CommandSpec[] = [];
+    const boundSecrets=new Map<string,string>([['MCP_API_TOKEN','old-dummy'],['ALLOWED_ORIGINS','https://old.invalid'],['ALLOWED_HOSTNAMES','old.invalid'],['CUSTOM_OTHER','keep']]);
     let observedSecretsFilePath: string | null = null;
     let observedSecretsFileContent: string | null = null;
     let deployShouldFail = false;
@@ -168,7 +169,10 @@ describe('Interfaz local de configuración MCP_API_TOKEN (src/setup)', () => {
         if (spec.executable === 'cf' && spec.args[0] === 'workers' && spec.args[1] === 'secrets') {
           return { exitCode: 0, stdout: 'MCP_API_TOKEN  secret_text\n', stderr: '' };
         }
+        if(spec.executable==='node'&&spec.args[1]==='secret'&&spec.args[2]==='list')return {exitCode:0,stdout:JSON.stringify([...boundSecrets.keys()].map(name=>({name,type:'secret_text'}))),stderr:''};
+        if(spec.executable==='node'&&spec.args[1]==='secret'&&spec.args[2]==='delete'){boundSecrets.delete(spec.args[3]);return {exitCode:0,stdout:'Deleted',stderr:''};}
         if (spec.executable === 'node' && spec.args[1] === 'secret' && spec.args[2] === 'put') {
+          boundSecrets.set(spec.args[3],spec.stdin??'');
           // Simula CLI imprimiendo accidentalmente el token para validar redacción
           return {
             exitCode: 0,
@@ -177,6 +181,8 @@ describe('Interfaz local de configuración MCP_API_TOKEN (src/setup)', () => {
           };
         }
         if (spec.executable === 'node' && spec.args[1] === 'build') {
+          const folder=join(spec.cwd,'.cloudflare','output','v1','workers','default');await mkdir(folder,{recursive:true});
+          await writeFile(join(folder,'worker.config.json'),JSON.stringify({name:spec.env?.AGENTBASE_SETUP_WORKER_NAME,env:{AIRTABLE_MCP:{worker:spec.env?.AGENTBASE_SETUP_WORKER_NAME}}}));
           return { exitCode: 0, stdout: 'Built Worker cleanly\n', stderr: '' };
         }
         if (spec.executable === 'cf' && spec.args[0] === 'deploy') {
@@ -189,7 +195,7 @@ describe('Interfaz local de configuración MCP_API_TOKEN (src/setup)', () => {
           if (deployShouldFail) {
             return { exitCode: 1, stdout: '', stderr: `Deploy error near ${secret}` };
           }
-          return { exitCode: 0, stdout: 'Deployed https://mcp-sqlite-airtable.workers.dev\n', stderr: '' };
+          return { exitCode: 0, stdout: `Deployed https://${spec.env?.AGENTBASE_SETUP_WORKER_NAME}.workers.dev\n`, stderr: '' };
         }
         return { exitCode: 1, stdout: '', stderr: 'unexpected command' };
       },
@@ -328,7 +334,7 @@ describe('Interfaz local de configuración MCP_API_TOKEN (src/setup)', () => {
       },
       body: JSON.stringify({
         token: secret,
-        workerName: 'mcp-sqlite-airtable',
+        workerName: 'synthetic-custom-worker',
         accountId: accountA,
       }),
     });
@@ -339,6 +345,8 @@ describe('Interfaz local de configuración MCP_API_TOKEN (src/setup)', () => {
     expect(putCmd?.stdin).toBe(secret);
     expect(putCmd?.env?.CLOUDFLARE_ACCOUNT_ID).toBe(accountA);
     expect(putCmd?.args.join(' ')).not.toContain(secret);
+    expect(boundSecrets.has('ALLOWED_ORIGINS')).toBe(false);expect(boundSecrets.has('ALLOWED_HOSTNAMES')).toBe(false);
+    expect(boundSecrets.get('ALLOW_PRIVATE_WEBHOOKS')).toBe('false');expect(boundSecrets.get('CUSTOM_OTHER')).toBe('keep');
 
     // 8. POST /api/deploy: crea archivo temporal para cf deploy, propaga CLOUDFLARE_ACCOUNT_ID y elimina archivo al acabar
     const deployOkRes = await rawSetupHttp({
@@ -353,16 +361,18 @@ describe('Interfaz local de configuración MCP_API_TOKEN (src/setup)', () => {
       },
       body: JSON.stringify({
         token: secret,
-        workerName: 'mcp-sqlite-airtable',
+        workerName: 'synthetic-custom-worker',
         accountId: accountA,
       }),
     });
     expect(deployOkRes.status).toBe(200);
     expect(observedSecretsFilePath).toBeTruthy();
-    expect(JSON.parse(observedSecretsFileContent!)).toEqual({ MCP_API_TOKEN: secret });
+    expect(JSON.parse(observedSecretsFileContent!)).toEqual({ MCP_API_TOKEN: secret, ALLOW_PRIVATE_WEBHOOKS:'false' });
     expect(existsSync(observedSecretsFilePath!)).toBe(false);
     const deployCmd = recordedSpecs.find((s) => s.executable === 'cf' && s.args[0] === 'deploy');
     expect(deployCmd?.env?.CLOUDFLARE_ACCOUNT_ID).toBe(accountA);
+    expect(deployCmd?.env?.AGENTBASE_SETUP_WORKER_NAME).toBe('synthetic-custom-worker');
+    expect(recordedSpecs.find(s=>s.args[1]==='build')?.env?.AGENTBASE_SETUP_WORKER_NAME).toBe('synthetic-custom-worker');
 
     deployShouldFail = true;
     const prevTmp = observedSecretsFilePath;
@@ -378,7 +388,7 @@ describe('Interfaz local de configuración MCP_API_TOKEN (src/setup)', () => {
       },
       body: JSON.stringify({
         token: secret,
-        workerName: 'mcp-sqlite-airtable',
+        workerName: 'synthetic-custom-worker',
       }),
     });
     expect(deployFailRes.status).toBe(500);

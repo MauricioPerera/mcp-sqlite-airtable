@@ -1,3 +1,5 @@
+import {parseDatetimeForm,datetimeMetadataName} from './dateTimeForm.js';
+import {BoundedSseQueue} from '../events/boundedSse.js';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { isVirtualField } from '../airtable/fieldEngine.js';
 import type { AirtableFieldDefinition, AirtableTable } from '../airtable/types.js';
@@ -84,9 +86,11 @@ function recordRateLimitHit(key: string, windowMs: number, now = Date.now()): vo
   }
 }
 
+import {htmxLiveClient} from './htmxLiveClient.js';
+
 const SECURITY_HEADERS: Record<string, string> = {
   'content-security-policy':
-    "default-src 'self'; script-src https://cdn.jsdelivr.net; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
   'referrer-policy': 'same-origin',
@@ -268,7 +272,7 @@ function resolveEffectiveUiPrincipal(
   deps: UiRouterDeps,
 ): { principal: AuthPrincipal | null; sessionToken?: string } {
   if (deps.principal) {
-    return { principal: deps.principal };
+    return { principal: deps.store.currentPrincipal(deps.principal) };
   }
   const cookies = parseCookies(request);
   const rawSession = cookies.get(SESSION_COOKIE_NAME);
@@ -365,7 +369,8 @@ function coerceFieldValue(
     if (raw === undefined) {
       return fromForm ? false : undefined;
     }
-    return raw === true || raw === 1 || raw === '1' || raw === 'true' || raw === 'on';
+    const value=fromForm&&Array.isArray(raw)?raw.at(-1):raw;
+    return value === true || value === 1 || value === '1' || value === 'true' || value === 'on';
   }
 
   if (raw === undefined) {
@@ -455,7 +460,7 @@ function buildAllowedPayloadFromSubmission(opts: {
       continue;
     }
 
-    const coerced = coerceFieldValue(def, opts.rawBody[name], opts.fromForm);
+    const coerced = opts.fromForm&&def.type==='datetime'?parseDatetimeForm(opts.rawBody[name],opts.rawBody[datetimeMetadataName(name)]):coerceFieldValue(def, opts.rawBody[name], opts.fromForm);
     if (coerced !== undefined) {
       result[name] = coerced;
     }
@@ -635,14 +640,17 @@ function handleUiSseStream(
   table: AirtableTable,
   forcedFilters: FilterCondition[],
 ): Response {
+  let authorizedStream=()=>true;
   const url = new URL(request.url);
   const heartbeatMs = parseUiHeartbeatMs(url.searchParams.get('heartbeatMs'));
 
   let cleanupFn: (() => void) | undefined;
+  let output:BoundedSseQueue|undefined;
   let unsubscribeFn: (() => void) | undefined;
   const matchesForced = (occ: EventOccurrence): boolean => {
     if (occ.data.table !== table.physicalTable) return false;
-    if (effectivePrincipal && !canReadPhysicalTable(effectivePrincipal, occ.data.table)) {
+    const current=resolveEffectiveUiPrincipal(request,deps).principal;
+    if (effectivePrincipal && (!current || !canAccessUiPage(current,page,'read') || !canAccessUiPage(current,page,'events'))) {
       return false;
     }
     if (forcedFilters.length === 0) return true;
@@ -661,6 +669,8 @@ function handleUiSseStream(
         matchTarget: 'any',
       },
       (occ: EventOccurrence) => {
+        if(!authorizedStream()){output?.abort();return;}
+        if(effectivePrincipal&&!resolveEffectiveUiPrincipal(request,deps).principal){output?.abort();return;}
         if (matchesForced(occ)) {
           sendSseFrame?.('db_event', {
             eventId: occ.eventId,
@@ -678,6 +688,8 @@ function handleUiSseStream(
     );
   }
 
+  const currentFilters=()=>{try{const current=deps.uiStore.getPageById(page.id);if(!current)return null;const view=current.viewId?deps.airtable.getView(current.viewId):null;return JSON.stringify([...(view?.filters??[]),...current.forcedFilters]);}catch{return null;}};
+  const initialFilters=JSON.stringify(forcedFilters);
   let sendSseFrame: ((eventName: string, data: unknown) => void) | undefined;
 
   const stream = new ReadableStream<Uint8Array>({
@@ -686,12 +698,20 @@ function handleUiSseStream(
       let closed = false;
       let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
+      const authorized=()=>{
+        const current=resolveEffectiveUiPrincipal(request,deps).principal,livePage=deps.uiStore.getPageById(page.id);
+        return !((effectivePrincipal&&!deps.store.isPrincipalScopeCurrent(effectivePrincipal)) || currentFilters()!==initialFilters || !livePage?.enabled || JSON.stringify([livePage.accessMode,livePage.allowedUsers,livePage.allowedRoles,livePage.forcedFilters,livePage.viewId])!==JSON.stringify([page.accessMode,page.allowedUsers,page.allowedRoles,page.forcedFilters,page.viewId]) || (effectivePrincipal && (!current || !canAccessUiPage(current,livePage,'read') || !canAccessUiPage(current,livePage,'events'))));
+      };
+      authorizedStream=authorized;
+      output=new BoundedSseQueue(controller,authorized,()=>cleanup(),256*1024);
       const sendFrame = (eventName: string, data: unknown) => {
         if (closed) return;
+        const current=resolveEffectiveUiPrincipal(request,deps).principal;
+        const livePage=deps.uiStore.getPageById(page.id);
+        if(!authorized()) {try{controller.error(new Error('Acceso revocado.'));}finally{cleanup();}return;}
         try {
-          controller.enqueue(
-            encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`),
-          );
+          const chunk=encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+          output!.write(chunk);
         } catch {
           cleanup();
         }
@@ -708,7 +728,7 @@ function handleUiSseStream(
         unsubscribeFn?.();
         request.signal?.removeEventListener('abort', cleanup);
         try {
-          controller.close();
+          output?.close();
         } catch {
           // Stream closed
         }
@@ -725,10 +745,9 @@ function handleUiSseStream(
 
       request.signal?.addEventListener('abort', cleanup, { once: true });
     },
-    cancel() {
-      cleanupFn?.();
-    },
-  });
+    pull(){output?.pull();},
+    cancel(){output?.cancel();cleanupFn?.();},
+  }, {highWaterMark:0});
 
   return new Response(stream, {
     status: 200,
@@ -798,7 +817,11 @@ export async function handleUiRequest(request: Request, deps: UiRouterDeps): Pro
 async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Promise<Response> {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
+  // Consume the bounded body before resolving credentials and current page policy.
+  // Mutation handlers below remain synchronous from authorization through commit.
+  const submittedFields=['POST','PATCH','PUT','DELETE'].includes(method)?await parseRequestFields(request):undefined;
   const basePath = resolveUiBasePath(request);
+  if(url.pathname==='/app/assets/live.js'&&method==='GET')return new Response(htmxLiveClient,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
   const csrfSecret = deps.uiStore.getCsrfSecret();
   const secure = isSecureRequest(request, url);
   const resolvedAuth = resolveEffectiveUiPrincipal(request, deps);
@@ -854,7 +877,7 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
 
     if (method === 'POST') {
       assertSameOriginMutation(request, url);
-      const rawBody = await parseRequestFields(request);
+      const rawBody = submittedFields!;
       const nextPath = sanitizeNextPath(
         typeof rawBody.next === 'string' ? rawBody.next : undefined,
         basePath,
@@ -963,7 +986,7 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
       return errorHtmlResponse('Método no permitido', 'Usa POST en /_logout.', 405);
     }
     assertSameOriginMutation(request, url);
-    const rawBody = await parseRequestFields(request);
+    const rawBody = submittedFields!;
     const csrfHeader = request.headers.get('x-csrf-token')?.trim();
     const submittedCsrf =
       csrfHeader || (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined);
@@ -1172,7 +1195,7 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
         recordRateLimitHit(submitRateKey, 60_000);
       }
 
-      const rawBody = await parseRequestFields(request);
+      const rawBody = submittedFields!;
       const csrfHeader = request.headers.get('x-csrf-token')?.trim();
       const submittedCsrf =
         csrfHeader || (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined);
@@ -1258,7 +1281,7 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
     }
     assertSameOriginMutation(request, url);
 
-    const rawBody = await parseRequestFields(request);
+    const rawBody = submittedFields!;
     const csrfHeader = request.headers.get('x-csrf-token')?.trim();
     const submittedCsrf =
       csrfHeader || (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined);
@@ -1343,7 +1366,7 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
     }
     assertSameOriginMutation(request, url);
 
-    const rawBody = await parseRequestFields(request);
+    const rawBody = submittedFields!;
     const csrfHeader = request.headers.get('x-csrf-token')?.trim();
     const submittedCsrf =
       csrfHeader || (typeof rawBody._csrf === 'string' ? rawBody._csrf.trim() : undefined);
@@ -1437,7 +1460,7 @@ async function handleUiRequestInternal(request: Request, deps: UiRouterDeps): Pr
     }
     assertSameOriginMutation(request, url);
 
-    const rawBody = await parseRequestFields(request);
+    const rawBody = submittedFields!;
     const csrfHeader = request.headers.get('x-csrf-token')?.trim();
     const submittedCsrf =
       csrfHeader ||

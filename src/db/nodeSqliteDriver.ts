@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statfsSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import type { SqlDriver, SqlParam, SqlRunResult } from './sqlDriver.js';
@@ -101,6 +101,11 @@ export class NodeSqliteDriver implements SqlDriver {
     } finally {
       this.txDepth = depth;
     }
+  }
+
+  storageStats(): {availableBytes:number} {
+    if(this.dbPath===':memory:')return {availableBytes:Number.MAX_SAFE_INTEGER};
+    const stat=statfsSync(dirname(this.dbPath));return {availableBytes:Number(stat.bavail)*Number(stat.bsize)};
   }
 
   close(): void {

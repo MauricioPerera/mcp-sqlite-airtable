@@ -249,6 +249,7 @@ export class EventLogClient extends EventEmitter {
       this.listenConnectPromise = undefined;
     }
 
+    clearInterval(this.leaseTimer);this.leaseTimer=undefined;
     const currentSub = this.listenSub;
     if (currentSub) {
       await currentSub.close().catch(() => {});
@@ -414,6 +415,7 @@ export class EventLogClient extends EventEmitter {
                   }
 
                   const msg = JSON.parse(rawPayload) as {
+                    result?:{cursor?:unknown;truncated?:boolean};
                     method?: string;
                     params?: Record<string, unknown>;
                     error?: { message?: string };
@@ -423,6 +425,7 @@ export class EventLogClient extends EventEmitter {
                     throw new Error(msg.error.message ?? 'Error en stream JSON-RPC');
                   }
 
+                  if(msg.result&&typeof msg.result.cursor==='string')this.lastCursor=msg.result.cursor;
                   if (msg.method === 'notifications/events/active') {
                     attempt = 0;
                     const cursor = msg.params?.cursor;
@@ -436,6 +439,8 @@ export class EventLogClient extends EventEmitter {
                     if (occurrence) {
                       this.recordAndEmitOccurrence(occurrence);
                     }
+                  } else if(msg.method==='notifications/events/alert'){
+                    const occurrence=msg.params?.event as EventOccurrence|undefined;if(occurrence){this.emit('alert',occurrence);this.emit('event',occurrence);}
                   } else if (msg.method === 'notifications/events/heartbeat') {
                     const cursor = msg.params?.cursor;
                     if (typeof cursor === 'string') {
@@ -506,6 +511,7 @@ export class EventLogClient extends EventEmitter {
   // Modo 'listen': MCP 2026-07-28 subscriptions/listen + events_poll reactivo
   // =========================================================================
 
+  private leaseTimer?:ReturnType<typeof setInterval>;
   private async connectListenOnce(): Promise<{
     client: Client;
     listenSub: McpSubscription;
@@ -526,6 +532,10 @@ export class EventLogClient extends EventEmitter {
     this.mcpClient = client;
 
     try {
+      if (this.subscriptionId) {
+        await client.callTool({name:'events_unsubscribe',arguments:{id:this.subscriptionId}});
+        this.subscriptionId=undefined;
+      }
       const subResult = await client.callTool({
         name: 'events_subscribe',
         arguments: {
@@ -537,6 +547,7 @@ export class EventLogClient extends EventEmitter {
             ? { changedFields: this.options.changedFields }
             : {}),
           matchTarget: this.options.matchTarget,
+          ttlMs: 60 * 60 * 1000,
         },
       });
 
@@ -560,6 +571,12 @@ export class EventLogClient extends EventEmitter {
       }
 
       this.subscriptionId = structured.subscription.id;
+      clearInterval(this.leaseTimer);
+      this.leaseTimer=setInterval(()=>{
+        if(this.stopping||this.mcpClient!==client||this.subscriptionId!==structured.subscription.id)return;
+        void client.callTool({name:'events_renew',arguments:{id:structured.subscription.id}}).catch(error=>{if(!this.stopping)this.emit('error',error);});
+      },20*60*1000);
+      this.leaseTimer.unref?.();
       this.subscriptionUri = structured.subscription.resourceUri;
       if (!this.lastCursor) {
         this.lastCursor = structured.cursor;
@@ -582,6 +599,7 @@ export class EventLogClient extends EventEmitter {
             needsAnotherDrain = false;
             let hasMore = true;
             while (hasMore && !this.stopping && this.mcpClient && this.subscriptionId) {
+              const previousCursor=this.lastCursor;
               const pollRes = await this.mcpClient.callTool({
                 name: 'events_poll',
                 arguments: {
@@ -610,7 +628,8 @@ export class EventLogClient extends EventEmitter {
               if (pollPayload.cursor) {
                 this.lastCursor = pollPayload.cursor;
               }
-              hasMore = Boolean(pollPayload.hasMore && list.length > 0);
+              hasMore = Boolean(pollPayload.hasMore);
+              if(hasMore && this.lastCursor===previousCursor) throw new Error('El cursor de eventos no avanzó.');
             }
           } while (needsAnotherDrain && !this.stopping);
         } catch (err) {
@@ -729,7 +748,7 @@ export class EventLogClient extends EventEmitter {
         if (this.mcpClient === current.client) {
           this.mcpClient = undefined;
           this.listenSub = undefined;
-          this.subscriptionId = undefined;
+          clearInterval(this.leaseTimer);this.leaseTimer=undefined;
         }
 
         if (!this.options.reconnect) {

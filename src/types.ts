@@ -48,6 +48,7 @@ export const OrderBySchema = z.object({
 export type OrderBy = z.infer<typeof OrderBySchema>;
 
 export interface DbEventRecord {
+  volatile?: true;
   seq: number;
   eventId: string;
   table: string;
@@ -60,6 +61,7 @@ export interface DbEventRecord {
 }
 
 export interface EventSubscription {
+  ownerId?: string;
   id: string;
   name?: string;
   table: string;
@@ -77,6 +79,7 @@ export interface EventSubscription {
 }
 
 export interface EventOccurrence {
+  volatile?: true;
   eventId: string;
   name: string;
   timestamp: string;

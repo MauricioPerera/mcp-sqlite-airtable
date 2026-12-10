@@ -30,7 +30,7 @@ describe('SqliteStore', () => {
 
     expect(table.name).toBe('orders');
     expect(table.primaryKey).toBe('id');
-    expect(store.listTables().map((t) => t.name)).toEqual(['orders']);
+    expect(store.listTables().map((t) => t.name)).toEqual(['agentbase_alerts','orders']);
 
     // Create
     const c1 = store.createRecord('orders', { customer: 'Ana', amount: 120 });

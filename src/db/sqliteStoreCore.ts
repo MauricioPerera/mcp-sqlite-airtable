@@ -1,4 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import {ROOT_ADMIN_PRINCIPAL, canPerform, hasUnrestrictedTableScope, type AuthPrincipal} from '../auth/authTypes.js';
+import {AuthStore} from '../auth/authStore.js';
+import {getActivePrincipal} from '../auth/authContext.js';
+import type { TrashAlert, RecordRestoreSelection } from './trashStore.js';
+import { getTrash, protectDeletion } from './trashStore.js';
+import { randomUUID,createHash,randomBytes,createCipheriv,createDecipheriv } from 'node:crypto';
 import {
   type ColumnDefinition,
   type CrudOperation,
@@ -26,6 +31,8 @@ import {
 import { matchesEventSubscription, toEventOccurrence } from '../events/filterEngine.js';
 
 export interface CreateSubscriptionInput {
+  authorizationId?:string;
+  ownerId?: string;
   id?: string;
   name?: string;
   table: string;
@@ -63,6 +70,9 @@ export interface DeleteRecordsOptions {
 }
 
 export interface PollEventsOptions {
+  forceOpaque?:boolean;
+  principal?:AuthPrincipal;
+  cursorScope?:string;
   subscriptionId?: string;
   table?: string;
   operations?: CrudOperation[];
@@ -92,6 +102,7 @@ interface RawEventRow extends Record<string, unknown> {
 }
 
 interface RawSubscriptionRow extends Record<string, unknown> {
+  owner_id?: string | null;
   id: string;
   name: string | null;
   table_name: string;
@@ -118,12 +129,35 @@ export class SqliteStoreCore {
   private readonly onEvent?: (event: DbEventRecord) => void;
   private readonly onSchemaChanged?: () => void;
   private readonly eventListeners = new Set<(event: DbEventRecord) => void>();
+  private readonly dropTableGuards=new Set<(table:string)=>void>();
+  addDropTableGuard(guard:(table:string)=>void){this.dropTableGuards.add(guard);return()=>{this.dropTableGuards.delete(guard);};}
   private readonly schemaListeners = new Set<() => void>();
   private readonly maxEvents: number;
   private readonly maxAffectedRows: number;
   private txDepth = 0;
+  private rootAuthorizationEpoch?:string;
+  setRootAuthorizationEpoch(epoch:string|undefined){this.rootAuthorizationEpoch=epoch;this.migrateLegacySubscriptionOwners();}
+  private ownerEpoch(id:string):string|undefined {return id==='root'?(this.rootAuthorizationEpoch??'local-root'):this.driver.get<{token_hash:string}>('SELECT token_hash FROM _mcp_users WHERE id=?',id)?.token_hash;}
+  private recoveryDepth = 0;
+  private recoveryValidationDepth=0;
+  private deletingIds=new Map<string,Set<string>>();
+  getDeletingIds(table:string):ReadonlySet<string>{return this.deletingIds.get(table)??new Set();}
+  addRestoreValidator(validator:(tables:string[],rows:(table:string)=>Iterable<Record<string,unknown>>)=>void){
+    return getTrash(this.driver).addRestoreValidator((tables,rows)=>{this.recoveryValidationDepth++;try{validator(tables,rows);}finally{this.recoveryValidationDepth--;}});
+  }
+  get isRestoringRecords(){return this.recoveryDepth>0&&this.recoveryValidationDepth===0;}
   private pendingEvents: DbEventRecord[] = [];
+  private emitting = false;
+  private emissionDepth = -1;
+  private causalDepth = new WeakMap<DbEventRecord, number>();
+  get currentEventDepth() { return Math.max(0,this.emissionDepth); }
+  private committedEvents: DbEventRecord[] = [];
   private pendingSchemaChange = false;
+  private readonly eventWriters = new Set<(event: DbEventRecord) => void>();
+  /** Synchronous writers run inside the mutation transaction. Errors roll back the data too. */
+  addEventWriter(writer: (event: DbEventRecord) => void): () => void {
+    this.eventWriters.add(writer); return () => { this.eventWriters.delete(writer); };
+  }
 
   constructor(
     driver: SqlDriver,
@@ -137,6 +171,35 @@ export class SqliteStoreCore {
     this.maxEvents = Math.max(options?.maxEvents ?? 50_000, 100);
     this.maxAffectedRows = Math.max(options?.maxAffectedRows ?? 5_000, 1);
     this.initInternalTables();
+    this.driver.exec(`CREATE TABLE IF NOT EXISTS "agentbase_alerts" (
+      id TEXT PRIMARY KEY, source TEXT NOT NULL, code TEXT NOT NULL, severity TEXT NOT NULL,
+      operation TEXT NOT NULL, kind TEXT NOT NULL, object_id TEXT, rows_count INTEGER NOT NULL,
+      bytes INTEGER NOT NULL, duration_ms INTEGER NOT NULL, timestamp TEXT NOT NULL, test INTEGER NOT NULL DEFAULT 0
+    )`);
+    getTrash(driver).setReporter(alert=>this.publishTrashAlert(alert));
+    protectDeletion(this, driver, 'dropTable', 'table', fn=>this.withTransaction(fn));
+    protectDeletion(this, driver, 'deleteRecords', 'record', fn=>this.withTransaction(fn));
+    protectDeletion(this, driver, 'deleteSubscription', 'subscription', fn=>this.withTransaction(fn));
+  }
+
+  publishTrashAlert(alert: TrashAlert): void {
+    const row={id:alert.id,source:'trash-monitor',code:alert.code,severity:alert.severity,operation:alert.operation,kind:alert.kind,object_id:alert.objectId??null,rows_count:alert.rows,bytes:alert.bytes,duration_ms:alert.durationMs,timestamp:alert.timestamp,test:alert.test?1:0};
+    try {
+      const event=this.driver.transaction(()=>{
+        this.driver.run('INSERT INTO agentbase_alerts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',...Object.values(row));
+        return this.insertEventRecord('agentbase_alerts','create',row.id,null,row,Object.keys(row));
+      });
+      this.queueEvents([event]);
+    } catch {
+      console.error(JSON.stringify({type:'agentbase.trash.extreme',...row,delivery:'volatile'}));
+      // Read-only subscription discovery + webhook delivery still work when SQLite cannot persist.
+      const event:DbEventRecord={seq:this.getLatestSeq(),volatile:true,eventId:`evt_${randomUUID()}`,table:'agentbase_alerts',operation:'create',rowId:row.id,before:null,after:{...row,delivery:'volatile'},changedFields:Object.keys(row),timestamp:row.timestamp};
+      this.emitEvents([event]);
+    }
+  }
+
+  private assertMutableTable(table:string):void {
+    if(table==='agentbase_alerts')throw new Error('La tabla de alertas es de solo lectura; la escribe el monitor del servidor.');
   }
 
   getDriver(): SqlDriver {
@@ -208,6 +271,57 @@ export class SqliteStoreCore {
         "updated_at" TEXT NOT NULL
       );
     `);
+    const subscriptionColumns=this.driver.all<{name:string}>('PRAGMA table_info(_mcp_subscriptions)');
+    for(const column of ['owner_id','owner_epoch','authorization_id'])if(!subscriptionColumns.some(c=>c.name===column))this.driver.exec(`ALTER TABLE _mcp_subscriptions ADD COLUMN ${column} TEXT`);
+  }
+
+  /** Only attributable legacy callbacks are migrated. Unknown callbacks stay retained and blocked. */
+  migrateLegacySubscriptionOwners():void {
+    const exists=(table:string)=>!!this.driver.get('SELECT 1 FROM sqlite_master WHERE type=\'table\' AND name=?',table);
+    if(!exists('_mcp_users'))return;
+    this.driver.transaction(()=>{
+      if(exists('_mcp_webhooks'))for(const row of this.driver.all<{id:string;owner_id:string;table_name:string;secret:string;config_json:string}>('SELECT * FROM _mcp_webhooks WHERE direction=\'outgoing\'')){
+        const sub=this.getSubscription(row.id),epoch=this.ownerEpoch(row.owner_id);
+        if(sub&&!sub.ownerId&&epoch&&sub.table===row.table_name&&sub.webhookSecret===row.secret&&sub.webhookUrl===JSON.parse(row.config_json).url)this.driver.run('UPDATE _mcp_subscriptions SET owner_id=?,owner_epoch=? WHERE id=? AND owner_id IS NULL',row.owner_id,epoch,row.id);
+      }
+      const owners=['root',...this.driver.all<{id:string}>('SELECT id FROM _mcp_users').map(row=>row.id)];
+      for(const sub of this.listSubscriptions(true).filter(sub=>!sub.ownerId&&sub.webhookUrl&&!sub.webhookSecret?.startsWith('vaultref:'))){
+        for(const owner of owners){
+          const names=['sqlite.record.created','sqlite.record.updated','sqlite.record.deleted','sqlite.record.changed'];
+          const matched=names.some(name=>'sub_'+createHash('sha256').update(JSON.stringify([owner,sub.webhookUrl,name,sub.table,sub.operations,sub.filters])).digest('hex').slice(0,32)===sub.id);
+          const epoch=this.ownerEpoch(owner);
+          if(matched&&epoch){this.driver.run('UPDATE _mcp_subscriptions SET owner_id=?,owner_epoch=? WHERE id=? AND owner_id IS NULL',owner,epoch,sub.id);break;}
+        }
+      }
+    });
+  }
+
+  currentPrincipal(p: AuthPrincipal): AuthPrincipal | null {
+    if (p.resolveCurrent) return p.resolveCurrent();
+    return p.isRootAdmin ? p : new AuthStore(this.driver).getPrincipalById(p.id);
+  }
+  isPrincipalScopeCurrent(p:AuthPrincipal):boolean{const current=this.currentPrincipal(p);return !!current&&JSON.stringify([current.isRootAdmin,current.permissions])===JSON.stringify([p.isRootAdmin,p.permissions]);}
+  captureAuthorization(principal:AuthPrincipal){
+    const p=this.currentPrincipal(principal);if(!p)throw new Error('Credencial revocada.');const epoch=this.ownerEpoch(p.id);
+    if(!epoch||!this.isAuthorizationCurrent(p.id,epoch,principal.authorizationId))throw new Error('Credencial revocada.');
+    const grant=principal.authorizationId?this.driver.get<{expires_at:number}>('SELECT expires_at FROM _mcp_oauth_tokens WHERE token_hash=?',principal.authorizationId):undefined;
+    return {ownerId:p.id,ownerEpoch:epoch,authorizationId:principal.authorizationId,expiresAtMs:grant?grant.expires_at*1000:undefined};
+  }
+  isAuthorizationCurrent(ownerId:string,epoch:string|null|undefined,authorizationId?:string|null):boolean{
+    if(!epoch||epoch!==this.ownerEpoch(ownerId))return false;
+    if(authorizationId){
+      const grant=this.driver.get<{principal_type:string;user_id:string|null;expires_at:number;token_kind:string}>('SELECT principal_type,user_id,expires_at,token_kind FROM _mcp_oauth_tokens WHERE token_hash=?',authorizationId);
+      if(!grant||grant.token_kind!=='access'||grant.expires_at<=Math.floor(Date.now()/1000)||(ownerId==='root'?grant.principal_type!=='root':grant.user_id!==ownerId))return false;
+    }
+    return !!(ownerId==='root'?ROOT_ADMIN_PRINCIPAL:new AuthStore(this.driver).getPrincipalById(ownerId));
+  }
+  isSubscriptionAuthorized(sub: EventSubscription, table = sub.table): boolean {
+    if (!sub.ownerId) return false;
+    const binding=this.driver.get<{owner_epoch:string|null;authorization_id:string|null}>('SELECT owner_epoch,authorization_id FROM _mcp_subscriptions WHERE id=?',sub.id);
+    if(!binding||!this.isAuthorizationCurrent(sub.ownerId,binding.owner_epoch,binding.authorization_id))return false;
+    const p = sub.ownerId === 'root' ? ROOT_ADMIN_PRINCIPAL : new AuthStore(this.driver).getPrincipalById(sub.ownerId);
+    if (!p) return false;
+    return table === '*' ? hasUnrestrictedTableScope(p,['read','events']) : canPerform(p,'read',{physicalTable:table}) && canPerform(p,'events',{physicalTable:table});
   }
 
   withTransaction<T>(fn: () => T): T {
@@ -236,7 +350,7 @@ export class SqliteStoreCore {
       }
       if (eventsToEmit.length > 0) {
         this.maybePruneEvents(eventsToEmit.length);
-        this.emitEvents(eventsToEmit);
+        this.emitEvents(eventsToEmit.sort((a,b)=>a.seq-b.seq));
       }
     }
 
@@ -264,7 +378,7 @@ export class SqliteStoreCore {
   purgeExpiredSubscriptions(): number {
     const nowIso = new Date().toISOString();
     const info = this.driver.run(
-      `DELETE FROM "_mcp_subscriptions" WHERE "expires_at" IS NOT NULL AND "expires_at" <= ?`,
+      `DELETE FROM "_mcp_subscriptions" WHERE "expires_at" IS NOT NULL AND "expires_at" <= ? AND substr(id,1,9) != 'hook_out_'`,
       nowIso,
     );
     return info.changes;
@@ -294,12 +408,21 @@ export class SqliteStoreCore {
   }
 
   private emitEvents(events: DbEventRecord[]): void {
-    for (const event of events) {
-      this.onEvent?.(event);
-      for (const listener of this.eventListeners) {
-        listener(event);
+    for (const event of events) this.causalDepth.set(event,this.emissionDepth+1);
+    this.committedEvents.push(...events);
+    if (this.emitting) return;
+    this.emitting = true;
+    try {
+      while (this.committedEvents.length) {
+        this.committedEvents.sort((a,b)=>a.seq-b.seq);
+        const event = this.committedEvents.shift()!;
+        this.emissionDepth = this.causalDepth.get(event) ?? 0;
+        for (const listener of [this.onEvent, ...this.eventListeners]) {
+          try { listener?.(event); }
+          catch { console.error('A post-commit event listener failed; continuing delivery.'); }
+        }
       }
-    }
+    } finally { this.emitting = false; this.emissionDepth = -1; }
   }
 
   private insertEventRecord(
@@ -327,7 +450,7 @@ export class SqliteStoreCore {
       timestamp,
     );
     const seq = Number(info.lastInsertRowid);
-    return {
+    const event: DbEventRecord = {
       seq,
       eventId,
       table,
@@ -338,6 +461,8 @@ export class SqliteStoreCore {
       changedFields,
       timestamp,
     };
+    for (const writer of this.eventWriters) writer(event);
+    return event;
   }
 
   private resolveRowId(
@@ -374,6 +499,7 @@ export class SqliteStoreCore {
   private parseSubscriptionRow(raw: RawSubscriptionRow): EventSubscription {
     return {
       id: raw.id,
+      ownerId: raw.owner_id ?? undefined,
       name: raw.name ?? undefined,
       table: raw.table_name,
       operations: JSON.parse(raw.operations_json) as CrudOperation[],
@@ -401,6 +527,7 @@ export class SqliteStoreCore {
     columns: ColumnDefinition[],
     ifNotExists = true,
   ): TableInfo {
+    this.assertMutableTable(table);
     const safeTable = validateIdentifier(table);
     if (columns.length === 0) {
       throw new Error('At least one column definition is required.');
@@ -497,6 +624,8 @@ export class SqliteStoreCore {
   }
 
   dropTable(table: string, ifExists = true): { dropped: boolean; table: string } {
+    for(const guard of this.dropTableGuards)guard(table);
+    this.assertMutableTable(table);
     const safeTable = validateIdentifier(table);
     const exists = this.driver.get<{ name: string }>(
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
@@ -519,11 +648,21 @@ export class SqliteStoreCore {
   // CRUD Operations
   // =========================================================================
 
+  private internalRowIdentity(info:TableInfo):{sql:string;property:string} {
+    const names=new Set(info.columns.map(column=>column.name.toLowerCase()));
+    const alias=['_rowid_','rowid','oid'].find(name=>!names.has(name));
+    if(!alias)throw new Error('No se puede mutar una tabla que oculta todos los alias rowid.');
+    let property='__mcp_rowid__';while(names.has(property.toLowerCase()))property+='_';
+    return {sql:quoteIdent(alias),property};
+  }
+
   createRecord(
     table: string,
     data: Record<string, unknown>,
   ): { row: Record<string, unknown>; event: DbEventRecord } {
+    this.assertMutableTable(table);
     const info = this.describeTable(table);
+    const identity=this.internalRowIdentity(info);
     const allowedCols = new Set(info.columns.map((c) => c.name));
     const keys = Object.keys(data);
 
@@ -551,7 +690,7 @@ export class SqliteStoreCore {
       }
 
       const rawInserted = this.driver.get(
-        `SELECT * FROM "${info.name}" WHERE rowid = ?`,
+        `SELECT * FROM "${info.name}" WHERE ${identity.sql} = ?`,
         lastRowid,
       );
 
@@ -665,7 +804,9 @@ export class SqliteStoreCore {
     rows: Record<string, unknown>[];
     events: DbEventRecord[];
   } {
+    this.assertMutableTable(table);
     const info = this.describeTable(table);
+    const identity=this.internalRowIdentity(info);
     const allowedCols = new Set(info.columns.map((c) => c.name));
     const updateKeys = Object.keys(options.data);
     if (updateKeys.length === 0) {
@@ -702,7 +843,7 @@ export class SqliteStoreCore {
 
     const result = this.withTransaction(() => {
       const beforeEntries = this.driver.all(
-        `SELECT rowid AS __mcp_rowid__, * FROM "${info.name}" ${clause}`,
+        `SELECT ${identity.sql} AS ${quoteIdent(identity.property)}, * FROM "${info.name}" ${clause}`,
         ...params,
       );
 
@@ -716,6 +857,9 @@ export class SqliteStoreCore {
         );
       }
 
+      if (info.columns.filter(c=>c.pk>0).some(c=>updateKeys.includes(c.name)&&beforeEntries.some(row=>valuesDiffer(row[c.name],options.data[c.name])))) {
+        throw new Error('Las claves primarias son inmutables; crea un registro nuevo para cambiar su identidad.');
+      }
       const setClause = updateKeys.map((k) => `"${k}" = ?`).join(', ');
       const setParams = updateKeys.map((k) => toSqlValue(options.data[k]));
       this.driver.run(
@@ -728,12 +872,12 @@ export class SqliteStoreCore {
       const events: DbEventRecord[] = [];
 
       for (const rawBefore of beforeEntries) {
-        const internalRowid = Number(rawBefore.__mcp_rowid__);
+        const internalRowid = Number(rawBefore[identity.property]);
         const cleanBefore = toPlainRow(rawBefore)!;
-        delete cleanBefore.__mcp_rowid__;
+        delete cleanBefore[identity.property];
 
         const rawAfter = this.driver.get(
-          `SELECT * FROM "${info.name}" WHERE rowid = ?`,
+          `SELECT * FROM "${info.name}" WHERE ${identity.sql} = ?`,
           internalRowid,
         );
         const cleanAfter = toPlainRow(rawAfter) ?? { ...cleanBefore };
@@ -775,7 +919,9 @@ export class SqliteStoreCore {
     deletedRows: Record<string, unknown>[];
     events: DbEventRecord[];
   } {
+    this.assertMutableTable(table);
     const info = this.describeTable(table);
+    const identity=this.internalRowIdentity(info);
     const allowedCols = new Set(info.columns.map((c) => c.name));
 
     const filters: FilterCondition[] = [...(options.filters ?? [])];
@@ -801,7 +947,7 @@ export class SqliteStoreCore {
 
     const result = this.withTransaction(() => {
       const beforeEntries = this.driver.all(
-        `SELECT rowid AS __mcp_rowid__, * FROM "${info.name}" ${clause}`,
+        `SELECT ${identity.sql} AS ${quoteIdent(identity.property)}, * FROM "${info.name}" ${clause}`,
         ...params,
       );
 
@@ -819,15 +965,18 @@ export class SqliteStoreCore {
         );
       }
 
+      const previousDeleted=this.deletingIds.get(info.name);
+      this.deletingIds.set(info.name,new Set([...(previousDeleted??[]),...beforeEntries.map(row=>this.resolveRowId(row,info.primaryKey,Number(row[identity.property])))]));
+      try {
       this.driver.run(`DELETE FROM "${info.name}" ${clause}`, ...params);
 
       const deletedRows: Record<string, unknown>[] = [];
       const events: DbEventRecord[] = [];
 
       for (const rawBefore of beforeEntries) {
-        const internalRowid = Number(rawBefore.__mcp_rowid__);
+        const internalRowid = Number(rawBefore[identity.property]);
         const cleanBefore = toPlainRow(rawBefore)!;
-        delete cleanBefore.__mcp_rowid__;
+        delete cleanBefore[identity.property];
 
         const rowId = this.resolveRowId(cleanBefore, info.primaryKey, internalRowid);
         deletedRows.push(cleanBefore);
@@ -849,9 +998,24 @@ export class SqliteStoreCore {
         deletedRows,
         events,
       };
+      } finally {if(previousDeleted)this.deletingIds.set(info.name,previousDeleted);else this.deletingIds.delete(info.name);}
     });
 
     return result;
+  }
+
+  restoreFromTrash(id: string, principal: AuthPrincipal, selection?: RecordRestoreSelection) {
+    return this.withTransaction(()=>{
+      const trash=getTrash(this.driver);
+      const restore=selection?(callback:Parameters<typeof trash.restore>[2])=>trash.restoreRecords(id,principal,selection,callback):(callback:Parameters<typeof trash.restore>[2])=>trash.restore(id,principal,callback);
+      this.recoveryDepth++;
+      try { return restore((table,before,after)=>{
+      const info=this.describeTable(table);
+      const clean=(row:Record<string,unknown>)=>Object.fromEntries(Object.entries(row).filter(([key])=>key!=='__recovery_rowid__'));
+      const event=this.insertEventRecord(table,before?'update':'create',this.resolveRowId(after,info.primaryKey,after.__recovery_rowid__ as number),before?clean(before):null,clean(after),Object.keys(after).filter(key=>key!=='__recovery_rowid__'));
+      this.queueEvents([event]);
+      }); } finally { this.recoveryDepth--; }
+    });
   }
 
   queryReadOnly(
@@ -920,6 +1084,13 @@ export class SqliteStoreCore {
     const lastSeq = input.startFromSeq ?? this.getLatestSeq();
 
     const existing = this.getSubscription(id);
+    const ownerId = input.ownerId ?? getActivePrincipal().id;
+    const authorizationId=input.authorizationId??getActivePrincipal().authorizationId;
+    if(authorizationId){
+      const grant=this.driver.get<{expires_at:number}>('SELECT expires_at FROM _mcp_oauth_tokens WHERE token_hash=? AND token_kind=\'access\'',authorizationId);
+      if(!grant||grant.expires_at*1000<=Date.now())throw new Error('La credencial OAuth ya no es válida.');
+    }
+    if (existing?.ownerId && existing.ownerId !== ownerId) throw new Error('La suscripción pertenece a otra identidad.');
     if (existing) {
       this.driver.run(
         `UPDATE "_mcp_subscriptions"
@@ -962,6 +1133,9 @@ export class SqliteStoreCore {
       );
     }
 
+    const epoch=this.ownerEpoch(ownerId);if(!epoch)throw new Error('El propietario ya no existe.');
+    this.driver.run('UPDATE _mcp_subscriptions SET owner_id=?,owner_epoch=?,authorization_id=? WHERE id=?',ownerId,epoch,authorizationId??null,id);
+    if(authorizationId)this.driver.run('UPDATE _mcp_subscriptions SET expires_at=CASE WHEN expires_at IS NULL OR expires_at>? THEN ? ELSE expires_at END WHERE id=?',new Date(this.driver.get<{expires_at:number}>('SELECT expires_at FROM _mcp_oauth_tokens WHERE token_hash=?',authorizationId)!.expires_at*1000).toISOString(),new Date(this.driver.get<{expires_at:number}>('SELECT expires_at FROM _mcp_oauth_tokens WHERE token_hash=?',authorizationId)!.expires_at*1000).toISOString(),id);
     return this.getSubscription(id)!;
   }
 
@@ -1009,6 +1183,56 @@ export class SqliteStoreCore {
     });
   }
 
+  private eventCursorKey():Buffer {
+    this.driver.exec('CREATE TABLE IF NOT EXISTS _mcp_event_cursor_key(id INTEGER PRIMARY KEY,key BLOB NOT NULL)');
+    this.driver.run('INSERT OR IGNORE INTO _mcp_event_cursor_key VALUES(1,?)',randomBytes(32));
+    return Buffer.from(this.driver.get<{key:Uint8Array}>('SELECT key FROM _mcp_event_cursor_key WHERE id=1')!.key);
+  }
+  private eventCursorScope(options:PollEventsOptions):string {
+    const s=options.subscriptionId?this.getSubscription(options.subscriptionId):undefined;
+    return JSON.stringify([options.principal?.id,options.cursorScope??null,s?.table??options.table??'*',s?.operations??options.operations??['create','update','delete'],s?.filters??options.filters??[],s?.changedFields??options.changedFields??[],s?.matchTarget??options.matchTarget??'any']);
+  }
+  decodeEventCursor(cursor:string,options:PollEventsOptions):number {
+    if(!cursor.startsWith('scan1.'))return decodeCursor(cursor);
+    if(!options.principal)throw new Error('El cursor requiere su identidad original.');
+    try{
+      const packed=Buffer.from(cursor.slice(6),'base64url');
+      const decipher=createDecipheriv('aes-256-gcm',this.eventCursorKey(),packed.subarray(0,12));
+      decipher.setAAD(Buffer.from(this.eventCursorScope(options)));decipher.setAuthTag(packed.subarray(12,28));
+      return decodeCursor(Buffer.concat([decipher.update(packed.subarray(28)),decipher.final()]).toString('utf8'));
+    }catch{throw new Error('Cursor inválido para esta identidad o filtro de eventos.');}
+  }
+  encodeEventCursor(seq:number,options:PollEventsOptions):string {
+    if(options.principal){const current=this.currentPrincipal(options.principal);if(!current)throw new Error('Credencial revocada.');options={...options,principal:current};}
+    const cursor=encodeCursor(seq);
+    if(!options.forceOpaque&&!options.cursorScope&&(!options.principal||hasUnrestrictedTableScope(options.principal,['read','events'])))return cursor;
+    const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',this.eventCursorKey(),iv);cipher.setAAD(Buffer.from(this.eventCursorScope(options)));
+    const encrypted=Buffer.concat([cipher.update(cursor,'utf8'),cipher.final()]);return 'scan1.'+Buffer.concat([iv,cipher.getAuthTag(),encrypted]).toString('base64url');
+  }
+
+  presentEventOccurrence(event:EventOccurrence,options:PollEventsOptions):EventOccurrence {
+    return {...event,cursor:this.encodeEventCursor(decodeCursor(event.cursor),options)};
+  }
+  presentEventRecord(event:DbEventRecord,options:PollEventsOptions):Record<string,unknown> {
+    const current=options.principal?this.currentPrincipal(options.principal):undefined;if(options.principal&&!current)throw new Error('Credencial revocada.');
+    if(!current||hasUnrestrictedTableScope(current,['read','events']))return {...event};
+    const {seq,...record}=event;return {...record,cursor:this.encodeEventCursor(seq,options)};
+  }
+  presentSubscription(sub:EventSubscription,principal:AuthPrincipal):Record<string,unknown>{
+    const current=this.currentPrincipal(principal);if(!current)throw new Error('Credencial revocada.');
+    return {...sub,lastSeq:hasUnrestrictedTableScope(current,['read','events'])?sub.lastSeq:undefined,webhookSecret:sub.webhookSecret?'[REDACTED]':undefined};
+  }
+  presentWebhookOccurrence(sub:EventSubscription,event:EventOccurrence):EventOccurrence{
+    const principal=sub.ownerId==='root'?ROOT_ADMIN_PRINCIPAL:sub.ownerId?new AuthStore(this.driver).getPrincipalById(sub.ownerId):null;
+    if(!principal)throw new Error('La identidad del callback ya no existe.');
+    let seq=decodeCursor(event.cursor);
+    if(!event.volatile&&this.driver.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_mcp_webhook_outbox'")){
+      const pending=this.driver.get<{seq:number|null}>(`SELECT MIN(event_seq) seq FROM _mcp_webhook_outbox WHERE subscription_id=? AND event_id!=? AND state NOT IN ('delivered','archived') AND event_seq>0`,sub.id,event.eventId)?.seq;
+      if(pending!=null&&pending>0)seq=Math.min(seq,pending-1);
+    }
+    return {...event,cursor:this.encodeEventCursor(seq,{principal,subscriptionId:sub.id,forceOpaque:true})};
+  }
+
   pollEvents(options: PollEventsOptions = {}): {
     events: DbEventRecord[];
     occurrences: EventOccurrence[];
@@ -1027,6 +1251,9 @@ export class SqliteStoreCore {
       if (!sub) {
         throw new Error(`Subscription "${options.subscriptionId}" does not exist.`);
       }
+      const actor=options.principal?this.currentPrincipal(options.principal):this.currentPrincipal(getActivePrincipal());
+      if(!actor)throw new Error('Credencial revocada.');
+      if(options.ack!==false&&(sub.ownerId??'root')!==actor.id&&!actor.isRootAdmin)throw new Error('Solo el propietario o administrador raíz puede reconocer esta suscripción. Usa ack:false para observarla.');
       if (sub.expiresAt) {
         const exp = Date.parse(sub.expiresAt);
         if (!Number.isNaN(exp) && exp <= Date.now()) {
@@ -1043,7 +1270,7 @@ export class SqliteStoreCore {
         expiresAt: undefined,
       };
       afterSeq =
-        options.cursor !== undefined ? decodeCursor(options.cursor) : sub.lastSeq;
+        options.cursor !== undefined ? this.decodeEventCursor(options.cursor,options) : sub.lastSeq;
     } else {
       filterSpec = {
         table: options.table ?? '*',
@@ -1053,7 +1280,7 @@ export class SqliteStoreCore {
         matchTarget: options.matchTarget ?? 'any',
         expiresAt: undefined,
       };
-      afterSeq = options.cursor !== undefined ? decodeCursor(options.cursor) : 0;
+      afterSeq = options.cursor !== undefined ? this.decodeEventCursor(options.cursor,options) : 0;
     }
 
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 500);
@@ -1084,7 +1311,7 @@ export class SqliteStoreCore {
         scanSeq = Number(raw.seq);
         scannedRows++;
         const parsed = this.parseEventRow(raw);
-        if (matchesEventSubscription(filterSpec, parsed)) {
+        if (matchesEventSubscription(filterSpec, parsed) && (!options.principal || (canPerform(options.principal,'read',{physicalTable:parsed.table})&&canPerform(options.principal,'events',{physicalTable:parsed.table})))) {
           if (matched.length < limit) {
             matched.push(parsed);
           } else {
@@ -1105,11 +1332,9 @@ export class SqliteStoreCore {
     }
 
     const latestReturnedSeq =
-      matched.length > 0
+      hasMore && matched.length >= limit
         ? matched[matched.length - 1].seq
-        : truncated
-          ? scanSeq
-          : afterSeq;
+        : scanSeq;
 
     if (options.subscriptionId && options.ack !== false && latestReturnedSeq > afterSeq) {
       this.driver.run(
@@ -1123,7 +1348,7 @@ export class SqliteStoreCore {
     return {
       events: matched,
       occurrences: matched.map((e) => toEventOccurrence(e)),
-      cursor: encodeCursor(latestReturnedSeq),
+      cursor: this.encodeEventCursor(latestReturnedSeq,options),
       hasMore,
       truncated,
     };

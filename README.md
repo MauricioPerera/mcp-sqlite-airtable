@@ -1,5 +1,9 @@
 # AgentBase — Base Relacional, HTMX UI y Eventos en Vivo para Agentes IA
 
+> Estado vigente: [arquitectura](docs/ARCHITECTURE.md), [inventario generado](docs/INVENTORY.md) y [correcciones EGM](docs/EGM-REMEDIATION.md). Los recuentos y verificaciones de versiones anteriores no sustituyen el discovery actual. Node dispone de webhooks durables y MCP Apps; Worker expone el subconjunto de adaptadores implementados.
+
+La implementación desplegada y probada con Dot está documentada en [verificación del VPS y Dot](docs/DEPLOYMENT-VERIFICATION-2026-12-09.md). Incluye papelera con restauración selectiva, formularios y vistas MCP Apps, webhooks durables y actualización de la UI por eventos.
+
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/MauricioPerera/mcp-sqlite-airtable)
 
 **[Landing Page y Docs Interactivas](https://mauricioperera.github.io/mcp-sqlite-airtable/)** · **[Prompt listo para tu IA (`PROMPT.md`)](PROMPT.md)** · **[Arquitectura Formal](docs/ARCHITECTURE.md)**
@@ -121,7 +125,7 @@ Ejemplo de configuración para un cliente MCP por `stdio`:
 
 ---
 
-## Capacidades expuestas (`64` herramientas y `16` recursos/templates)
+## Capacidades expuestas (selección; [inventario completo](docs/INVENTORY.md))
 
 ### Herramientas de Esquema y CRUD SQLite (`10`)
 - `sqlite_create_table`: crea tablas con columnas tipadas (`TEXT`, `INTEGER`, `REAL`, `BLOB`, `NUMERIC`), `primaryKey`, `autoIncrement`, `notNull`, `unique` y `defaultValue`.
@@ -161,7 +165,7 @@ Ejemplo de configuración para un cliente MCP por `stdio`:
 - `sqlite://templates`
 - `sqlite://ui/pages` y `sqlite://ui/pages/{slug}`
 
-### Herramientas Airtable Headless (`at_*`, `37` en total)
+### Herramientas Airtable Headless (`at_*`, `44` en total)
 - **Bases y Esquema (`11`)**: `at_create_base`, `at_list_bases`, `at_get_base_schema`, `at_delete_base`, `at_create_table`, `at_delete_table`, `at_add_field`, `at_update_field`, `at_delete_field`, `at_export_base`, `at_import_base`
 - **Registros, Lotes y Datos (`11`)**: `at_create_record`, `at_read_records`, `at_get_record`, `at_update_record`, `at_delete_record`, `at_upsert_record`, `at_batch_create_records`, `at_batch_update_records`, `at_search_records`, `at_export_table`, `at_import_records`
 - **Comentarios (`3`)**: `at_add_comment`, `at_list_comments`, `at_delete_comment`
@@ -178,7 +182,7 @@ Un agente con permisos `admin` (o el token raíz `MCP_API_TOKEN`) puede emitir B
 - `auth_rotate_user_token`: genera un nuevo token e invalida al instante el anterior.
 - `auth_delete_user`: revoca permanentemente un usuario.
 
-### Vistas y Formularios HTMX gobernados por MCP (`ui_*`, `7` en total — `64` herramientas totales)
+### Vistas y Formularios HTMX gobernados por MCP (`ui_*`; inventario completo enlazado arriba)
 Permite que el agente genere y publique formularios, tablas, tableros Kanban y listas HTML reactivas con HTMX + SSE sobre `/app/:slug` (y `/w/<workspaceId>/app/:slug` en Cloudflare Workers), sin exponer HTML arbitrario ni perder validaciones, fórmulas o automatizaciones:
 - `ui_create_form`: publica formularios tipados (`public_submit` o `authenticated`) con protección CSRF HMAC-SHA256, *honeypot* y `hiddenDefaults` anti-*mass assignment*.
 - `ui_create_page`: publica vistas `table`, `kanban` o `list` con edición inline CSP-safe (`<details>` + `hx-patch`), quick-create con inyección automática de defaults desde `forcedFilters`, controles ocultos según RBAC real, paginación y búsqueda `?q=` ampliada hasta `2,000` registros, restricción granular por página (`allowedUsers` / `allowedRoles`) y actualización en tiempo real vía `hx-ext="sse"`.
@@ -244,7 +248,7 @@ El proyecto incluye un cliente reactivo ([src/client/eventLogClient.ts](src/clie
 | `--token <secreto>` / `MCP_API_TOKEN` | Token Bearer para conectarse a servidores o Workers protegidos. |
 | `--workspace <id>` / `MCP_WORKSPACE_ID` | Envía cabecera `X-Workspace-Id` al conectarse a Cloudflare Workers. |
 | `--changed-fields <c1,c2>` | En `update`, filtra por columnas específicas modificadas. |
-| `--cursor <cursor>` | Cursor base64url inicial para reanudar en modo `stream`. |
+| `--cursor <cursor>` | Cursor de evento o continuación opaca para reanudar en modo `stream`. |
 | `--no-reconnect` | Desactiva la reconexión automática ante cierre remoto. |
 | `--output <ruta>` / `--format <pretty\|jsonl>` | Guarda salida formateada o JSON Lines en disco. |
 
@@ -268,7 +272,7 @@ npm run client -- --mode listen --table orders --filter status:eq:paid --match-t
 
 ## Despliegue oficial en Cloudflare Workers (`agents` + `agents/mcp/server`) y VPS Linux
 
-El servidor soporta despliegue en el edge sobre **Cloudflare Workers + Durable Objects con SQLite integrado** (`AirtableMcpAgent` y `createMcpHandler` en [cloudflare.config.ts](cloudflare.config.ts)) o como servicio persistente en **VPS Linux (`systemd` + proxy Nginx TLS)** sobre Node.js 24+. Consulta [docs/ARCHITECTURE.md#9-despliegue-triple-node-local-vps-linux-y-cloudflare-workers](docs/ARCHITECTURE.md#9-despliegue-triple-node-local-vps-linux-y-cloudflare-workers) para los detalles arquitectónicos.
+El servidor soporta despliegue en el edge sobre **Cloudflare Workers + Durable Objects con SQLite integrado** (`AirtableMcpAgent` y `createMcpHandler` en [cloudflare.config.ts](cloudflare.config.ts)) o como servicio persistente en **VPS Linux (`systemd` + proxy Nginx TLS)** sobre Node.js 24+. Consulta [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) para los detalles arquitectónicos.
 
 - **Aislamiento estricto por workspace:** cada workspace se enruta a su propia instancia `AirtableMcpAgent` (`getAgentByName`) mediante `/w/<workspaceId>/mcp` (y `/w/<workspaceId>/health`) o cabecera `X-Workspace-Id` en `/mcp`. El identificador debe cumplir `[A-Za-z0-9_-]{1,64}`; cualquier ruta `/w/...` o cabecera `X-Workspace-Id` inválida devuelve **`400 Bad Request`** (sin caer silenciosamente a `default`).
 - **Autenticación `fail-closed` y UI web:** `/mcp`, `/health`, `/api/v1/*` y `/w/<workspaceId>/*` exigen `Authorization: Bearer <MCP_API_TOKEN | mcp_u_...>` (salvo `OPTIONS` o `ALLOW_UNAUTHENTICATED_DEV="true"`). Por su parte, las rutas `/app/*` y `/w/<workspaceId>/app/*` permiten páginas públicas (`public_read`, `public_submit`), formulario `/app/_login` (PBKDF2 / token) y sesión web por cookie `HttpOnly` `mcp_ui_session`, rechazando peticiones anónimas en vistas `authenticated` y respondiendo `503` si falta `MCP_API_TOKEN`. Si `MCP_API_TOKEN` no está configurado, solo corre con `ALLOW_UNAUTHENTICATED_DEV="true"` en desarrollo local.
@@ -322,3 +326,5 @@ cf deploy --secrets-file .env.secrets
 
 > [!NOTE]
 > El paquete `cf@1.0.0-rc.7` viene incluido en `devDependencies`, por lo que `npm run cf:setup`, `npm run cf:build`, `npm run cf:dev` y `npm run cf:deploy` utilizan automáticamente [cloudflare.config.ts](cloudflare.config.ts) con Build Output `v1`. Al mismo tiempo, [wrangler.jsonc](wrangler.jsonc) habilita el botón **Deploy to Cloudflare**, Workers Builds y `npx wrangler deploy`.
+
+La corrección de los hallazgos EGM posteriores a la limpieza está descrita en [docs/EGM-POST-AUDIT.md](docs/EGM-POST-AUDIT.md).

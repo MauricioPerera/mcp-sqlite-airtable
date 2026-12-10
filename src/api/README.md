@@ -2,7 +2,7 @@
 
 Capa HTTP RESTful sobre `/api/v1/*` (y `/w/<workspaceId>/api/v1/*` en Cloudflare Workers) diseñada para frontends *headless*, scripts y BFFs bajo exactamente las mismas reglas RBAC que el servidor MCP.
 
-## Archivo (`1`)
+## Archivos (`2`)
 
 | Archivo | Rol y exportaciones clave |
 |---|---|
@@ -16,3 +16,8 @@ Capa HTTP RESTful sobre `/api/v1/*` (y `/w/<workspaceId>/api/v1/*` en Cloudflare
 - **Vistas:** `GET /api/v1/views`, `GET /api/v1/views/:viewId/records`
 - **Tablas SQLite físicas:** `GET /api/v1/tables`, `GET /api/v1/tables/:table`, `GET|POST /api/v1/tables/:table/records`, `GET|PATCH|PUT|DELETE /api/v1/tables/:table/records/:id`
 - **Eventos:** `GET /api/v1/events`, `GET /api/v1/events/stream`
+
+## Archivos adicionales
+
+- [publications.ts](publications.ts)
+- [restApi.ts](restApi.ts)

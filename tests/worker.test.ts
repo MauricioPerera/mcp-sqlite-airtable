@@ -415,7 +415,7 @@ describe('Cloudflare Worker (AirtableMcpAgent + createMcpHandler + DurableObject
     const betaTablesJson = (await betaTablesRes.json()) as {
       result: { structuredContent: { tables: unknown[] } };
     };
-    expect(betaTablesJson.result.structuredContent.tables).toEqual([]);
+    expect(betaTablesJson.result.structuredContent.tables).toEqual([expect.objectContaining({name:'agentbase_alerts',rowCount:0})]);
 
     // 5. Abrir SEP-3415 events/stream en alpha y verificar Upgrade SSE + replay de evento
     const streamRes = await mcpPost(

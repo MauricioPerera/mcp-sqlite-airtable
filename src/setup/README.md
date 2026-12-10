@@ -1,12 +1,16 @@
-# `src/setup/` — Asistente Web Local de Despliegue Cloudflare
+# src/setup
 
-Interfaz web temporal en `http://127.0.0.1:3456` (`npm run cf:setup` / binario `setup`) para generar secretos y desplegar en Cloudflare Workers sin exponer credenciales en historial de shell.
+Asistente local de Cloudflare. El nombre efectivo se propaga a build, binding y deploy; las opciones vacías eliminan secretos anteriores y false se escribe explícitamente.
 
-## Archivos (`4`)
+El [inventario generado](../../docs/INVENTORY.md) enumera módulos, herramientas, recursos, plantillas y tablas de los perfiles Node y Worker. Se regenera con `npm run build && npm run docs:inventory`; CI comprueba que coincide.
 
-| Archivo | Rol y exportaciones clave |
-|---|---|
-| `cloudflareOps.ts` | `SetupPayloadSchema` (valida token mínimo 16 chars y sin caracteres de control, nombre de Worker, ID de cuenta de 32 hex, `ALLOWED_ORIGINS`/`ALLOWED_HOSTNAMES`), `detectWorkerName`, `checkCloudflareStatus`, `writeLocalDevVars`, `pushSecretsToWorker` (vía `stdin`) y `buildAndDeployWithSecrets`. |
-| `uiHtml.ts` | `renderSetupHtml`: genera la SPA local autocontenida con token generado en navegador, validación de cuenta y progreso de despliegue. |
-| `setupServer.ts` | `startSetupServer`: servidor HTTP `127.0.0.1`-only con `hostHeaderValidation`, token CSRF generado por sesión, límite de cuerpo `32 KB` y endpoints `/api/status`, `/api/save-local`, `/api/push-secret`, `/api/deploy` y `/api/shutdown`. |
-| `cli.ts` | `parseSetupCliArgs`, `runSetupCli`: arranca el asistente local y abre el navegador de forma no bloqueante salvo `--no-open`. |
+## Archivos
+
+- [cli.ts](cli.ts)
+- [cloudflareOps.ts](cloudflareOps.ts)
+- [setupServer.ts](setupServer.ts)
+- [uiHtml.ts](uiHtml.ts)
+
+## Contrato vigente
+
+Consulta [arquitectura](../../docs/ARCHITECTURE.md) y [correcciones EGM](../../docs/EGM-REMEDIATION.md). Los informes VERIFICACION-* documentan pruebas históricas, no un inventario actual.

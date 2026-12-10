@@ -46,6 +46,8 @@ export const FieldOptionsSchema = z
     precision: z.number().int().min(0).max(10).optional(),
     max: z.number().int().min(1).max(10).optional(), // rating max (default 5)
     targetTable: z.string().min(1).optional(), // link
+    targetBaseId: z.string().min(1).optional(), // defaults to the owning base
+    onDelete: z.enum(['restrict','clear']).optional(), // link integrity policy
     multiple: z.boolean().optional(), // link multiple
     linkField: z.string().min(1).optional(), // lookup / rollup
     targetField: z.string().min(1).optional(), // lookup / rollup

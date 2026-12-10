@@ -10,7 +10,7 @@ import {
   UiPageTypeSchema,
   UiThemeSchema,
 } from '../ui/uiTypes.js';
-import { isVirtualField } from './fieldEngine.js';
+import { normalizeLinkIds, isVirtualField, hydratedFieldInput, orderFormulaFields } from './fieldEngine.js';
 import { validateFormula } from './formulaEngine.js';
 import type { AirtableEngine } from './airtableEngine.js';
 import {
@@ -18,13 +18,14 @@ import {
   AutomationActionSchema,
   AutomationTriggerSchema,
   type AirtableFieldInput,
+  type AirtableFieldDefinition,
   type AutomationAction,
 } from './types.js';
 import { UserRoleSchema } from '../auth/authTypes.js';
 
 export const BASE_SNAPSHOT_VERSION = '1.0' as const;
 export const MAX_SNAPSHOT_EXPORT_ROWS_PER_TABLE = 10_000;
-export const MAX_SNAPSHOT_IMPORT_TOTAL_ROWS = 5_000;
+// No global row cap: the exporter can include 10000 rows in each of many tables.
 
 export const BaseSnapshotImportModeSchema = z.enum(['create_new', 'merge', 'replace']);
 export type BaseSnapshotImportMode = z.infer<typeof BaseSnapshotImportModeSchema>;
@@ -631,6 +632,7 @@ export function assertImportBasePermissions(
   }
 }
 
+const snapshotId=(value:unknown):string=>{const text=String(value),n=Number(text);return text.trim()!==''&&Number.isSafeInteger(n)?String(n):text;};
 function remapLinkValue(
   rawValue: unknown,
   multiple: boolean,
@@ -642,20 +644,14 @@ function remapLinkValue(
     return multiple ? [] : null;
   }
 
-  const rawIds = Array.isArray(rawValue)
-    ? rawValue.map(String).filter(Boolean)
-    : typeof rawValue === 'string' && rawValue.trim() !== ''
-      ? [rawValue.trim()]
-      : typeof rawValue === 'number'
-        ? [String(rawValue)]
-        : [];
+  const rawIds=normalizeLinkIds(rawValue,multiple);
 
   if (rawIds.length === 0) {
     return multiple ? [] : null;
   }
 
   const resolvedIds = rawIds.map((oldTargetId) => {
-    const mapped = targetMap?.get(oldTargetId);
+    const mapped = targetMap?.get(snapshotId(oldTargetId));
     if (mapped !== undefined) return mapped;
     if (allowExistingTargetFallback) return oldTargetId;
     throw new Error(
@@ -675,12 +671,14 @@ function clearDefaultBaseContents(airtable: AirtableEngine): void {
   }
   const existingTables = airtable.listTables('default');
   // Drop virtual fields and outbound links first so deleteTable never hits dependency blockers
-  for (const t of existingTables) {
-    for (const f of t.fields) {
-      if (isVirtualField(f.type)) {
-        airtable.deleteField('default', t.slug, f.name);
-      }
+  const pending=existingTables.flatMap(t=>t.fields.filter(f=>isVirtualField(f.type)).map(f=>({table:t.slug,field:f.name})));
+  while(pending.length){
+    let progressed=false,lastError:unknown;
+    for(let i=pending.length-1;i>=0;i--){
+      try {airtable.deleteField('default',pending[i].table,pending[i].field);pending.splice(i,1);progressed=true;}
+      catch(error){lastError=error;}
     }
+    if(!progressed)throw lastError??new Error('Dependencias virtuales cíclicas.');
   }
   for (const t of existingTables) {
     const refreshed = airtable.getTable('default', t.slug);
@@ -718,6 +716,8 @@ function validateSnapshotForImport(
     );
   }
 
+  if(mode==='replace'&&deps.airtable.getBase(targetBaseId))deps.airtable.assertBaseReplacementConsumers(targetBaseId);
+
   const seenTableSlugs = new Set<string>();
   for (const t of snapshot.tables) {
     const slug = validateIdentifier(t.slug);
@@ -728,6 +728,7 @@ function validateSnapshotForImport(
     validateIdentifier(t.primaryField);
     for (const f of t.fields) {
       validateIdentifier(f.name);
+      if(f.type==='link'&&f.options?.targetBaseId&&f.options.targetBaseId!==snapshot.base.id)throw new Error('La importación de snapshots con enlaces entre bases requiere conservar y validar las referencias externas; no se modificó nada. Usa el respaldo SQLite completo para recuperar este conjunto.');
       if (f.type === 'formula' && f.options?.expression) {
         validateFormula(f.options.expression);
       }
@@ -759,13 +760,12 @@ function validateSnapshotForImport(
       if (!seenTableSlugs.has(slug)) {
         throw new Error(`La sección data["${slug}"] referencia una tabla inexistente en snapshot.tables.`);
       }
+      const ids=new Set<string>();
+      for(const row of rows)if(row.id!==undefined&&row.id!==null){const key=snapshotId(row.id);if(ids.has(key))throw new Error(`ID duplicado en snapshot: ${slug}/${key}`);ids.add(key);}
+
       totalRows += rows.length;
     }
-    if (totalRows > MAX_SNAPSHOT_IMPORT_TOTAL_ROWS) {
-      throw new Error(
-        `El snapshot contiene ${totalRows} filas, excediendo el máximo permitido de ${MAX_SNAPSHOT_IMPORT_TOTAL_ROWS} por importación.`,
-      );
-    }
+    // Imports are atomic; request size and available SQLite storage remain bounded separately.
   }
 
   if ((options.includeUiPages ?? false) && snapshot.uiPages && !deps.uiStore) {
@@ -784,12 +784,30 @@ function validateSnapshotForImport(
 /**
  * Restores or clones a BaseSnapshot into SQLite atomically within a single transaction.
  */
+function snapshotVirtualDeclarations(tables:BaseSnapshotTable[],baseId:string){
+  const byTable=new Map(tables.map(table=>[table.slug,table]));
+  for(const table of tables){
+    // Formula-only cycles are invalid; row-dependent recursion through links can be acyclic and valid.
+    orderFormulaFields(table.fields as AirtableFieldDefinition[]);
+    for(const field of table.fields)if(field.type==='lookup'||field.type==='rollup'){
+      const link=table.fields.find(candidate=>candidate.name===field.options?.linkField);
+      if(!link||link.type!=='link')throw new Error('El campo calculado requiere un enlace declarado válido.');
+      if(field.type==='lookup'&&!field.options?.targetField)throw new Error('El lookup requiere un campo destino.');
+      if((link.options?.targetBaseId??baseId)===baseId&&link.options?.targetTable&&field.options?.targetField){
+        const target=byTable.get(link.options.targetTable),name=field.options.targetField;
+        if(target&&!target.fields.some(candidate=>candidate.name===name)&&!['id','created_at','updated_at'].includes(name))throw new Error('El campo calculado referencia un campo destino inexistente en el snapshot.');
+      }
+    }
+  }
+  return tables.flatMap(table=>table.fields.filter(field=>isVirtualField(field.type)).map(field=>({table,field})));
+}
+
 export function importBaseSnapshot(
   deps: { airtable: AirtableEngine; uiStore?: UiStore; allowPrivateWebhooks?: boolean },
   options: ImportBaseOptions,
 ): ImportBaseResult {
   const { airtable, uiStore } = deps;
-  const { snapshot } = options;
+  const snapshot = structuredClone(options.snapshot);
   const includeData = options.includeData ?? true;
   const includeViews = options.includeViews ?? true;
   const includeAutomations = options.includeAutomations ?? true;
@@ -798,6 +816,22 @@ export function importBaseSnapshot(
 
   const validated = validateSnapshotForImport(deps, snapshot, options);
   const { targetBaseId, mode, orderedTables, warnings } = validated;
+  for(const table of orderedTables)for(const field of table.fields)if(field.type==='link'&&field.options?.targetBaseId===snapshot.base.id)field.options.targetBaseId=targetBaseId;
+
+  if(mode==='merge'&&airtable.getBase(targetBaseId)){
+    const canonical=(value:unknown):string=>JSON.stringify(value,(_key,item)=>item&&typeof item==='object'&&!Array.isArray(item)?Object.fromEntries(Object.keys(item).sort().filter(key=>item[key]!==undefined).map(key=>[key,item[key]])):item);
+    for(const table of orderedTables){
+      if(!airtable.listTables(targetBaseId).some(current=>current.slug===table.slug))continue;
+      const existing=new Map(airtable.getTable(targetBaseId,table.slug).fields.map(field=>[field.name,field]));
+      for(const field of table.fields){
+        const prior=existing.get(field.name);if(!prior)continue;
+        const options=(f:{type:string;options?:Record<string,unknown>})=>f.type==='link'?{...f.options,targetBaseId:f.options?.targetBaseId??targetBaseId,multiple:Boolean(f.options?.multiple),onDelete:f.options?.onDelete??'clear'}:f.options??{};
+        if(prior.type!==field.type||canonical(options(prior))!==canonical(options(field)))throw new Error(`Conflicto de esquema en merge: "${table.slug}.${field.name}" tiene un tipo u opciones incompatibles con el snapshot.`);
+      }
+    }
+  }
+
+  const virtualDeclarations=snapshotVirtualDeclarations(orderedTables,targetBaseId);
 
   if (options.dryRun) {
     const existingBase = airtable.getBase(targetBaseId);
@@ -850,7 +884,7 @@ export function importBaseSnapshot(
     airtable.withTransaction(() => {
     if (mode === 'replace' && airtable.getBase(targetBaseId)) {
       if (targetBaseId === 'default') {
-        clearDefaultBaseContents(airtable);
+        airtable.withBaseReplacement('default',()=>clearDefaultBaseContents(airtable));
       } else {
         airtable.deleteBase(targetBaseId);
       }
@@ -872,6 +906,7 @@ export function importBaseSnapshot(
     const addedFieldsByTable = new Map<string, Set<string>>();
     const createdTablesInPass1 = new Set<string>();
 
+    const importedLinkDefaults:Array<{table:string;field:string;value:unknown}>=[];
     // Pass 1a: Create tables with non-link physical fields (or add missing scalar fields on merge)
     for (const t of orderedTables) {
       const exists = airtable.listTables(targetBaseId).some((cur) => cur.slug === t.slug);
@@ -888,11 +923,7 @@ export function importBaseSnapshot(
               createdTablesInPass1.has(f.options.targetTable),
           );
         }
-        if (initialFields.length === 0) {
-          throw new Error(
-            `La tabla "${t.slug}" no tiene campos físicos escalares ni enlaces acíclicos iniciales para crearse.`,
-          );
-        }
+        // Empty staging schemas still have id/timestamps. Later passes install links/virtuals.
 
         airtable.createTable({
           baseId: targetBaseId,
@@ -900,7 +931,7 @@ export function importBaseSnapshot(
           name: t.name,
           description: t.description,
           primaryField: t.primaryField,
-          fields: initialFields,
+          fields: initialFields.map(f=>{if(f.type!=='link'||f.defaultValue===undefined)return f;importedLinkDefaults.push({table:t.slug,field:f.name,value:f.defaultValue});const {defaultValue,...schema}=f;return schema;}),
         });
         createdTablesInPass1.add(t.slug);
         tablesCreated++;
@@ -910,7 +941,7 @@ export function importBaseSnapshot(
         tablesMerged++;
         const currentTable = airtable.getTable(targetBaseId, t.slug);
         const currentByName = new Map(currentTable.fields.map((f) => [f.name, f]));
-        const tracked = new Set(currentTable.fields.map((f) => f.name));
+        const tracked = new Set<string>();
         createdTablesInPass1.add(t.slug);
 
         for (const f of scalarPhysical) {
@@ -949,39 +980,25 @@ export function importBaseSnapshot(
           added.add(f.name);
           continue;
         }
-        airtable.addField(targetBaseId, t.slug, f);
+        if(f.defaultValue!==undefined)importedLinkDefaults.push({table:t.slug,field:f.name,value:f.defaultValue});
+        const {defaultValue:deferredDefault,...linkSchema}=f;
+        airtable.addField(targetBaseId, t.slug, linkSchema);
         added.add(f.name);
         fieldsAdded++;
       }
     }
 
-    // Pass 1c: Add virtual fields (lookup/rollup before formula)
-    for (const t of orderedTables) {
-      const added = addedFieldsByTable.get(t.slug)!;
-      const existingByName = new Map(
-        airtable.getTable(targetBaseId, t.slug).fields.map((f) => [f.name, f]),
-      );
-      const virtualOrdered = [
-        ...t.fields.filter((f) => f.type === 'lookup' || f.type === 'rollup'),
-        ...t.fields.filter((f) => f.type === 'formula'),
-      ];
-      for (const f of virtualOrdered) {
-        if (added.has(f.name)) continue;
-        const existingField = existingByName.get(f.name);
-        if (existingField) {
-          if (existingField.type !== f.type) {
-            throw new Error(
-              `Conflicto de esquema en merge: "${t.slug}.${f.name}" existe como "${existingField.type}" y no como "${f.type}".`,
-            );
-          }
-          added.add(f.name);
-          continue;
-        }
-        airtable.addField(targetBaseId, t.slug, f);
-        added.add(f.name);
-        fieldsAdded++;
-      }
+    // Pass 1c: declare virtual metadata together, then validate the complete schema atomically.
+    // This supports lookup/formula targets through self-links without artificial scalar fields.
+    const virtualAdditions:Array<{tableSlug:string;field:AirtableFieldInput}>=[];
+    for(const {table,field} of virtualDeclarations){
+      const added=addedFieldsByTable.get(table.slug)!;if(added.has(field.name))continue;
+      const existing=airtable.getTable(targetBaseId,table.slug).fields.find(candidate=>candidate.name===field.name);
+      if(existing){if(existing.type!==field.type)throw new Error(`Conflicto de esquema en merge: "${table.slug}.${field.name}".`);}
+      else{virtualAdditions.push({tableSlug:table.slug,field});fieldsAdded++;}
+      added.add(field.name);
     }
+    airtable.addVirtualFieldDefinitions(targetBaseId,virtualAdditions);
 
     // Pass 2a: Import records in topological order, tracking oldId -> newId
     const idMap = new Map<string, Map<string, string>>();
@@ -1015,7 +1032,7 @@ export function importBaseSnapshot(
         for (let rowIdx = 0; rowIdx < tableRows.length; rowIdx++) {
           const srcRow = tableRows[rowIdx];
           const oldId =
-            srcRow.id !== undefined && srcRow.id !== null ? String(srcRow.id) : undefined;
+            srcRow.id !== undefined && srcRow.id !== null ? snapshotId(srcRow.id) : undefined;
           const createPayload: Record<string, unknown> = {};
           const rowDeferred: Array<{
             fieldName: string;
@@ -1030,7 +1047,7 @@ export function importBaseSnapshot(
             const linkMeta = linkDefs.get(fname);
 
             if (!linkMeta) {
-              createPayload[fname] = rawVal;
+              createPayload[fname] = hydratedFieldInput(t.fields.find(f=>f.name===fname)!.type,rawVal);
               continue;
             }
 
@@ -1093,6 +1110,54 @@ export function importBaseSnapshot(
       }
     }
 
+    // Resolve only typed record identities, never arbitrary numbers/text/JSON values.
+    const remapId=(table:string,value:unknown):unknown=>{
+      if(value===null||value===undefined)return value;
+      if(typeof value==='string'&&value.includes('{{'))return value;
+      const mapped=idMap.get(table)?.get(snapshotId(value));
+      if(mapped!==undefined)return mapped;
+      if(mode==='merge')return value;
+      throw new Error(`Referencia literal no resoluble: ${table}/${String(value)}. Se revierte la importación.`);
+    };
+    const referenceTable=(table:string,column:string):string|undefined=>{
+      if(column==='id')return table;
+      const field=snapshot.tables.find(t=>t.slug===table)?.fields.find(f=>f.name===column);
+      if(field?.type!=='link'||!field.options?.targetTable)return;
+      if(field.options.targetBaseId&&field.options.targetBaseId!==snapshot.base.id&&field.options.targetBaseId!==targetBaseId)return;
+      return field.options.targetTable;
+    };
+    const remapData=(table:string,data:Record<string,unknown>):Record<string,unknown>=>Object.fromEntries(Object.entries(data).map(([column,value])=>{
+      const target=referenceTable(table,column);if(!target)return[column,value];
+      const field=snapshot.tables.find(t=>t.slug===table)?.fields.find(f=>f.name===column);
+      if(field?.type==='link'&&value!==null&&value!==undefined){
+        const multiple=!!field.options?.multiple,ids=normalizeLinkIds(value,multiple);
+        if(typeof value==='string'&&value.includes('{{')&&ids.length===1&&ids[0]===value.trim()){
+          if(multiple&&value.trim().startsWith('['))throw new Error('Referencia de enlace ambigua: usa un arreglo JSON válido con plantillas entre comillas o una plantilla completa.');
+          return[column,value];
+        }
+        if(!multiple&&ids.length>1)throw new Error('Un enlace simple no admite varios destinos.');
+        const mapped=ids.map(id=>remapId(target,id));return[column,multiple?mapped:mapped[0]??null];
+      }
+      return[column,Array.isArray(value)?value.map(v=>remapId(target,v)):remapId(target,value)];
+    }));
+    const remapFilters=(table:string,filters:typeof snapshot.views[number]['filters'])=>filters.map(filter=>{
+      const target=referenceTable(table,filter.column);if(!target)return filter;
+      if(['is_null','is_not_null'].includes(filter.operator))return filter;
+      if(!['eq','neq','in','not_in'].includes(filter.operator))throw new Error(`Filtro ambiguo sobre identidad ${table}.${filter.column}: ${filter.operator}`);
+      const field=snapshot.tables.find(t=>t.slug===table)?.fields.find(f=>f.name===filter.column);
+      const mapValue=(value:unknown):unknown=>{
+        if(field?.type==='link'&&field.options?.multiple&&typeof value==='string'&&value.trim().startsWith('[')){
+          const parsed:unknown=JSON.parse(value);if(!Array.isArray(parsed))throw new Error('Filtro de enlace múltiple ambiguo.');
+          return JSON.stringify(normalizeLinkIds(value,true).map(id=>remapId(target,id)));
+        }
+        return Array.isArray(value)?value.map(id=>remapId(target,id)):remapId(target,value);
+      };
+      const value=['in','not_in'].includes(filter.operator)&&Array.isArray(filter.value)?filter.value.map(mapValue):mapValue(filter.value);
+      return {...filter,value};
+    });
+
+    for(const item of importedLinkDefaults)airtable.updateField(targetBaseId,item.table,item.field,{defaultValue:remapData(item.table,{[item.field]:item.value})[item.field]});
+
     // Pass 3a: Views
     let viewsCreated = 0;
     const viewIdMap = new Map<string, string>();
@@ -1112,7 +1177,7 @@ export function importBaseSnapshot(
           tableSlug: v.tableSlug,
           name: v.name,
           type: v.type,
-          filters: v.filters,
+          filters: remapFilters(v.tableSlug,v.filters),
           sorts: v.sorts,
           visibleFields: v.visibleFields,
           groupBy: v.groupBy,
@@ -1128,7 +1193,7 @@ export function importBaseSnapshot(
     let commentsImported = 0;
     if (includeData && includeComments && snapshot.comments) {
       for (const c of snapshot.comments) {
-        const oldRowId = String(c.rowId);
+        const oldRowId = snapshotId(c.rowId);
         const mappedRowId =
           idMap.get(c.tableSlug)?.get(oldRowId) ?? (mode === 'merge' ? oldRowId : undefined);
         if (mappedRowId === undefined) {
@@ -1165,8 +1230,8 @@ export function importBaseSnapshot(
             description: p.description,
             baseId: targetBaseId,
             table: p.tableSlug,
-            fields: p.fields ?? [{ name: 'id' }],
-            hiddenDefaults: p.hiddenDefaults ?? {},
+            fields: (p.fields ?? [{ name: 'id' }]).map(field=>({...field,...('defaultValue' in field?{defaultValue:remapData(p.tableSlug,{[field.name]:field.defaultValue})[field.name]}:{})})),
+            hiddenDefaults: remapData(p.tableSlug,p.hiddenDefaults ?? {}),
             accessMode: p.accessMode === 'authenticated' ? 'authenticated' : 'public_submit',
             allowedUsers: p.allowedUsers ?? [],
             allowedRoles: p.allowedRoles ?? [],
@@ -1188,7 +1253,7 @@ export function importBaseSnapshot(
             viewId: mappedViewId,
             visibleFields: p.visibleFields,
             groupBy: p.groupBy,
-            forcedFilters: p.forcedFilters ?? [],
+            forcedFilters: remapFilters(p.tableSlug,p.forcedFilters ?? []),
             sorts: p.sorts ?? [],
             accessMode: p.accessMode === 'authenticated' ? 'authenticated' : 'public_read',
             allowedUsers: p.allowedUsers ?? [],
@@ -1225,6 +1290,10 @@ export function importBaseSnapshot(
               : act.baseId;
           return {
             ...act,
+            ...(remappedBase===targetBaseId?{
+              ...('rowId' in act&&act.rowId!==undefined?{rowId:remapId(act.table??auto.trigger.table,act.rowId) as string|number}:{}),
+              ...('data' in act?{data:remapData(act.table,act.data)}:{}),
+            }:{}),
             baseId: remappedBase,
           };
         });
@@ -1232,7 +1301,7 @@ export function importBaseSnapshot(
           baseId: targetBaseId,
           name: auto.name,
           enabled: auto.enabled,
-          trigger: auto.trigger,
+          trigger: {...auto.trigger,filters:remapFilters(auto.trigger.table,auto.trigger.filters??[])},
           actions: remappedActions,
           maxDepth: auto.maxDepth,
         });

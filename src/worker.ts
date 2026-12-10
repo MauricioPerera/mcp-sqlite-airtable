@@ -19,6 +19,7 @@ import { UiStore } from './ui/uiStore.js';
 import { handleUiRequest } from './ui/htmxRouter.js';
 import { runWithPrincipal } from './auth/authContext.js';
 import {
+  hasUnrestrictedTableScope,
   ROOT_ADMIN_PRINCIPAL,
   USER_TOKEN_PREFIX,
   type AuthPrincipal,
@@ -239,6 +240,7 @@ export class AirtableMcpAgent extends Agent<Env> {
 
     const hub = new EventHub({
       onError: logError,
+      supportsManagedWebhooks: false,
       waitUntil,
       allowPrivateWebhooks: this.env.ALLOW_PRIVATE_WEBHOOKS === 'true',
     });
@@ -250,6 +252,7 @@ export class AirtableMcpAgent extends Agent<Env> {
     const airtable = new AirtableEngine(store, hub, logError);
     const authStore = new AuthStore(driver);
     const oauthStore = new OAuthStore(driver);
+    store.setRootAuthorizationEpoch(this.env.MCP_API_TOKEN?createHash('sha256').update(this.env.MCP_API_TOKEN,'utf8').digest('hex'):undefined);
     const uiStore = new UiStore(driver);
 
     const parsedOrigins = parseAllowedOrigins(this.env.ALLOWED_ORIGINS);
@@ -266,7 +269,7 @@ export class AirtableMcpAgent extends Agent<Env> {
       : undefined;
 
     const mcpHandler = createMcpHandler(
-      () => createSqliteMcpServer(store, hub, { airtable, authStore, uiStore }),
+      () => createSqliteMcpServer(store, hub, { airtable, authStore, uiStore, runtime:'worker' }),
       {
         route: '/mcp',
         legacy: 'stateless',
@@ -471,6 +474,16 @@ export class AirtableMcpAgent extends Agent<Env> {
       return auth.response;
     }
 
+    if(auth.principal){
+      const raw=extractBearerToken(request.headers.get('authorization'));
+      const original=auth.principal;
+      const fp=this.env.MCP_API_TOKEN?createHash('sha256').update(this.env.MCP_API_TOKEN,'utf8').digest('hex'):undefined;
+      auth.principal={...original,resolveCurrent:()=>{
+        if(!raw)return original.isRootAdmin?original:authStore.getPrincipalById(original.id);
+        if(raw===this.env.MCP_API_TOKEN)return ROOT_ADMIN_PRINCIPAL;
+        return raw.startsWith(OAUTH_TOKEN_PREFIX)?oauthStore.authenticateAccessToken(raw,authStore,fp,`${url.origin}${oauthPrefix}/mcp`):authStore.authenticateToken(raw);
+      }};
+    }
     if (isUiRoute) {
       const rootSecretFp = this.env.MCP_API_TOKEN
         ? createHash('sha256').update(this.env.MCP_API_TOKEN, 'utf8').digest('hex')
@@ -510,11 +523,11 @@ export class AirtableMcpAgent extends Agent<Env> {
           runtime: 'cloudflare-workers-agents',
           protocolRevision: '2026-07-28',
           extensions: ['io.modelcontextprotocol/events'],
-          tables: store.listTables().length,
-          bases: airtable.listBases().length,
-          views: airtable.listViews().length,
-          activeSubscriptions: store.listSubscriptions().length,
-          latestEventSeq: store.getLatestSeq(),
+          tables: hasUnrestrictedTableScope(effectivePrincipal,['read','events'])?store.listTables().length:undefined,
+          bases: hasUnrestrictedTableScope(effectivePrincipal,['read','events'])?airtable.listBases().length:undefined,
+          views: hasUnrestrictedTableScope(effectivePrincipal,['read','events'])?airtable.listViews().length:undefined,
+          activeSubscriptions: hasUnrestrictedTableScope(effectivePrincipal,['read','events'])?store.listSubscriptions().length:undefined,
+          latestEventSeq: hasUnrestrictedTableScope(effectivePrincipal,['read','events'])?store.getLatestSeq():undefined,
         }),
         corsHeaders,
       );

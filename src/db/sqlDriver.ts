@@ -22,5 +22,6 @@ export interface SqlDriver {
     ...params: SqlParam[]
   ): T[];
   transaction<T>(fn: () => T): T;
+  storageStats?(): {availableBytes:number};
   close(): void;
 }

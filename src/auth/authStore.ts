@@ -1,3 +1,4 @@
+import { getTrash, protectDeletion } from '../db/trashStore.js';
 import {
   createHash,
   pbkdf2,
@@ -9,6 +10,8 @@ import {
 import type { SqlDriver } from '../db/sqlDriver.js';
 import {
   buildPermissionsFromRole,
+  IdentityTypeSchema,
+  type IdentityType,
   USER_TOKEN_PREFIX,
   UserPermissionsSchema,
   UserRoleSchema,
@@ -34,9 +37,11 @@ interface RawUserRow extends Record<string, unknown> {
   updated_at: string;
   last_used_at: string | null;
   password_hash?: string | null;
+  identity_type?: string;
 }
 
 export interface CreateUserInput {
+  identityType?: IdentityType;
   name: string;
   description?: string;
   role: UserRole;
@@ -48,6 +53,7 @@ export interface CreateUserInput {
 }
 
 export interface UpdateUserInput {
+  identityType?: IdentityType;
   description?: string;
   role?: UserRole;
   permissions?: UserPermissionsOverride;
@@ -153,6 +159,7 @@ export async function verifyUserPasswordAsync(
 export class AuthStore {
   constructor(private readonly driver: SqlDriver) {
     this.initSchema();
+    protectDeletion(this, driver, 'deleteUser', 'user');
   }
 
   private initSchema(): void {
@@ -178,6 +185,7 @@ export class AuthStore {
     `);
 
     const cols = this.driver.all<{ name: string }>(`PRAGMA table_info("_mcp_users")`);
+    this.driver.exec("CREATE TABLE IF NOT EXISTS _mcp_user_identity_types (user_id TEXT PRIMARY KEY, identity_type TEXT NOT NULL)");
     if (!cols.some((c) => c.name === 'password_hash')) {
       this.driver.exec(`ALTER TABLE "_mcp_users" ADD COLUMN "password_hash" TEXT;`);
     }
@@ -188,6 +196,7 @@ export class AuthStore {
     const parsedPerms = UserPermissionsSchema.parse(JSON.parse(raw.permissions_json));
     return {
       id: raw.id,
+      identityType: IdentityTypeSchema.parse(this.driver.get<{identity_type:string}>('SELECT identity_type FROM _mcp_user_identity_types WHERE user_id=?', raw.id)?.identity_type ?? 'legacy'),
       name: raw.name,
       description: raw.description ?? undefined,
       tokenPrefix: raw.token_prefix,
@@ -214,6 +223,8 @@ export class AuthStore {
   }
 
   createUser(input: CreateUserInput): { user: UserRecord; token: string } {
+    return this.driver.transaction(() => {
+    const identityType = IdentityTypeSchema.parse(input.identityType ?? 'legacy');
     const safeName = this.validateUserName(input.name);
     const existing = this.getUserByNameOrId(safeName);
     if (existing) {
@@ -255,8 +266,10 @@ export class AuthStore {
       passwordHash,
     );
 
+    this.driver.run('INSERT INTO _mcp_user_identity_types VALUES (?,?)', id, identityType);
     const user = this.getUserByNameOrId(id)!;
     return { user, token };
+    });
   }
 
   getUserByNameOrId(userRef: string): UserRecord | null {
@@ -276,6 +289,7 @@ export class AuthStore {
   }
 
   updateUser(userRef: string, updates: UpdateUserInput): UserRecord {
+    return this.driver.transaction(() => {
     const current = this.getUserByNameOrId(userRef);
     if (!current) {
       throw new Error(`El usuario "${userRef}" no existe.`);
@@ -287,6 +301,7 @@ export class AuthStore {
       }
     }
 
+    const identityType = IdentityTypeSchema.parse(updates.identityType ?? current.identityType);
     const nextRole = updates.role ?? current.role;
     const nextPermissions: UserPermissions = updates.permissions
       ? buildPermissionsFromRole(nextRole, {
@@ -342,6 +357,8 @@ export class AuthStore {
       );
     }
 
+    this.driver.run('INSERT INTO _mcp_user_identity_types VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET identity_type=excluded.identity_type', current.id, identityType);
+
     if (
       updates.password !== undefined ||
       updates.enabled === false ||
@@ -352,6 +369,7 @@ export class AuthStore {
     }
 
     return this.getUserByNameOrId(current.id)!;
+    });
   }
 
   private revokeUiSessionsForUser(userId: string): void {
@@ -409,6 +427,7 @@ export class AuthStore {
       return { deleted: false };
     }
     this.revokeUiSessionsForUser(current.id);
+    this.driver.run('DELETE FROM _mcp_user_identity_types WHERE user_id=?', current.id);
     const info = this.driver.run(`DELETE FROM "_mcp_users" WHERE "id" = ?`, current.id);
     return {
       deleted: info.changes > 0,
@@ -495,7 +514,10 @@ export class AuthStore {
     if (!(await verifyUserPasswordAsync(password, raw.password_hash))) {
       return null;
     }
-    return this.rowToActivePrincipal(raw, true);
+    // Password verification yields: reset/revocation must win over an in-flight login.
+    const fresh = this.driver.get<RawUserRow>('SELECT * FROM "_mcp_users" WHERE "id" = ? LIMIT 1', raw.id);
+    if (!fresh || fresh.password_hash !== raw.password_hash || fresh.token_hash !== raw.token_hash) return null;
+    return this.rowToActivePrincipal(fresh, true);
   }
 
   authenticateToken(rawToken: string): AuthPrincipal | null {

@@ -432,9 +432,7 @@ function buildSecretEntries(payload: SetupPayload): Record<string, string> {
   if (payload.allowedHostnames && payload.allowedHostnames.trim() !== '') {
     entries.ALLOWED_HOSTNAMES = payload.allowedHostnames.trim();
   }
-  if (payload.allowPrivateWebhooks) {
-    entries.ALLOW_PRIVATE_WEBHOOKS = 'true';
-  }
+  entries.ALLOW_PRIVATE_WEBHOOKS = payload.allowPrivateWebhooks ? 'true' : 'false';
   return entries;
 }
 
@@ -626,6 +624,23 @@ export async function checkCloudflareStatus(
   };
 }
 
+async function reconcileSecretNames(projectRoot:string,payload:SetupPayload,runner:CommandRunner,steps:OperationStepResult[]):Promise<boolean>{
+ const script=resolve(projectRoot,'node_modules','wrangler','bin','wrangler.js');
+ const account=resolveAccountId(payload.accountId),env=account?{CLOUDFLARE_ACCOUNT_ID:account}:undefined;
+ const desired=buildSecretEntries(payload),managed=['MCP_API_TOKEN','ALLOWED_ORIGINS','ALLOWED_HOSTNAMES','ALLOW_PRIVATE_WEBHOOKS'];
+ const list=()=>runner.run({executable:'node',args:[script,'secret','list','--name',payload.workerName],cwd:projectRoot,env,timeoutMs:45000});
+ const before=await list();if(before.exitCode!==0){steps.push({step:'verify managed secrets',exitCode:1,output:'No se pudo consultar el inventario de secretos.'});return false;}
+ const names=parseSecretNamesOutput(before.stdout);
+ for(const key of managed.filter(key=>!(key in desired)&&names.includes(key))){
+  const deleted=await runner.run({executable:'node',args:[script,'secret','delete',key,'--name',payload.workerName,'--force'],cwd:projectRoot,env,timeoutMs:45000});
+  steps.push({step:`wrangler secret delete ${key}`,exitCode:deleted.exitCode,output:deleted.exitCode===0?'Eliminado.':'No se pudo eliminar.'});if(deleted.exitCode!==0)return false;
+ }
+ const after=await list();if(after.exitCode!==0)return false;
+ const actual=new Set(parseSecretNamesOutput(after.stdout));
+ const valid=managed.every(key=>actual.has(key)===(key in desired));
+ steps.push({step:'verify managed secrets',exitCode:valid?0:1,output:valid?'Inventario verificado sin leer valores.':'El inventario remoto no coincide con la configuración solicitada.'});return valid;
+}
+
 export async function pushSecretsToWorker(
   projectRoot: string,
   payload: SetupPayload,
@@ -644,7 +659,8 @@ export async function pushSecretsToWorker(
   }
 
   const effectiveAccountId = resolveAccountId(payload.accountId);
-  const cmdEnv = effectiveAccountId ? { CLOUDFLARE_ACCOUNT_ID: effectiveAccountId } : undefined;
+  if(!WORKER_NAME_RE.test(payload.workerName))return {ok:false,message:'Nombre de Worker inválido.',steps:[]};
+  const cmdEnv = { ...(effectiveAccountId ? { CLOUDFLARE_ACCOUNT_ID: effectiveAccountId } : {}), AGENTBASE_SETUP_WORKER_NAME:payload.workerName };
   const steps: OperationStepResult[] = [];
 
   for (const [key, value] of Object.entries(entries)) {
@@ -678,6 +694,7 @@ export async function pushSecretsToWorker(
     }
   }
 
+  if(!await reconcileSecretNames(projectRoot,payload,runner,steps))return {ok:false,message:'La configuración remota no quedó verificada; revisa los pasos aplicados.',steps};
   let savedLocal = false;
   let local: LocalDevVarsStatus | undefined;
   if (payload.alsoSaveLocal) {
@@ -718,7 +735,8 @@ export async function buildAndDeployWithSecrets(
   }
 
   const effectiveAccountId = resolveAccountId(payload.accountId);
-  const cmdEnv = effectiveAccountId ? { CLOUDFLARE_ACCOUNT_ID: effectiveAccountId } : undefined;
+  if(!WORKER_NAME_RE.test(payload.workerName))return {ok:false,message:'Nombre de Worker inválido.',steps:[]};
+  const cmdEnv = { ...(effectiveAccountId ? { CLOUDFLARE_ACCOUNT_ID: effectiveAccountId } : {}), AGENTBASE_SETUP_WORKER_NAME:payload.workerName };
   const steps: OperationStepResult[] = [];
 
   const buildRes = await runner.run({
@@ -745,6 +763,10 @@ export async function buildAndDeployWithSecrets(
     };
   }
 
+  const manifestPath=join(projectRoot,'.cloudflare','output','v1','workers','default','worker.config.json');
+  let manifest:{name?:string;env?:Record<string,{worker?:string}>};
+  try{manifest=JSON.parse(await readFile(manifestPath,'utf8'));}catch{return {ok:false,message:'No se pudo verificar el manifiesto construido.',steps};}
+  if(manifest.name!==payload.workerName||manifest.env?.AIRTABLE_MCP?.worker!==payload.workerName)return {ok:false,message:'El manifiesto apunta a otro Worker; no se desplegó.',steps};
   const cfDir = join(projectRoot, '.cloudflare');
   await mkdir(cfDir, { recursive: true });
   const digest = createHash('sha256').update(randomUUID()).digest('hex').slice(0, 12);
@@ -759,7 +781,7 @@ export async function buildAndDeployWithSecrets(
   try {
     const deployRes = await runner.run({
       executable: 'cf',
-      args: ['deploy', '--prebuilt', '--secrets-file', relativeSecretsFile],
+      args: ['deploy', '--prebuilt', '--worker', payload.workerName, '--secrets-file', relativeSecretsFile],
       cwd: projectRoot,
       env: cmdEnv,
       timeoutMs: 120_000,
@@ -784,10 +806,12 @@ export async function buildAndDeployWithSecrets(
         steps,
       };
     }
+    if(!sanitizedDeploy.includes(payload.workerName))return {ok:false,message:'Cloudflare terminó el comando, pero su salida no confirma el Worker solicitado.',steps};
   } finally {
     await unlink(absSecretsFile).catch(() => {});
   }
 
+  if(!await reconcileSecretNames(projectRoot,payload,runner,steps))return {ok:false,message:'Despliegue realizado; la configuración remota no quedó verificada.',steps};
   let savedLocal = false;
   let local: LocalDevVarsStatus | undefined;
   if (payload.alsoSaveLocal) {

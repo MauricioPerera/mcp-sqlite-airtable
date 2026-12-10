@@ -1,3 +1,4 @@
+import { getTrash, protectDeletion } from '../db/trashStore.js';
 import { randomUUID } from 'node:crypto';
 import type { DbEventRecord } from '../types.js';
 import type { SqlDriver } from '../db/sqlDriver.js';
@@ -16,6 +17,7 @@ import type {
 } from './types.js';
 
 export interface AutomationHost {
+  currentEventDepth?: () => number;
   createRecord(
     baseId: string,
     tableSlug: string,
@@ -133,7 +135,7 @@ export class AutomationEngine {
     private readonly hub: EventHub,
     private readonly host: AutomationHost,
     private readonly onError?: (error: Error) => void,
-  ) {}
+  ) { protectDeletion(this, driver, 'deleteAutomation', 'automation'); }
 
   private parseAutomationRow(raw: RawAutomationRow): AirtableAutomation {
     return {
@@ -215,6 +217,7 @@ export class AutomationEngine {
           );
         }
       } else if (action.type === 'webhook') {
+        if(!this.hub.supportsManagedWebhooks)throw new Error('Las acciones webhook requieren el runtime Node.');
         validateWebhookUrl(action.url, {
           allowPrivate: this.hub.allowPrivateWebhooks,
         });
@@ -417,7 +420,7 @@ export class AutomationEngine {
         continue;
       }
 
-      const nextDepth = this.currentDepth + 1;
+      const nextDepth = Math.max(this.currentDepth, (this.host.currentEventDepth?.() ?? 0)) + 1;
       if (nextDepth > automation.maxDepth) {
         this.recordRun(
           automation,

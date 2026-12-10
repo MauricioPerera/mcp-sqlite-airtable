@@ -1,3 +1,12 @@
+import {getChat,CHAT_STREAM_PATH} from '../chat/chatManager.js';
+import {getApiPublications,PUBLISHED_API_PREFIX} from '../api/publications.js';
+import {runWithApiHttpContext} from '../auth/authContext.js';
+import {canPerform,hasUnrestrictedTableScope} from '../auth/authTypes.js';
+import { startWebhookOutbox } from '../events/webhookOutbox.js';
+import { getWebhookManager, INCOMING_PREFIX } from '../events/webhookManager.js';
+import { handleIncomingWebhook } from './incomingWebhookHttp.js';
+import {NavigationStreams} from './navigationStreams.js';
+import {readNavigation} from './navigationCatalog.js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createMcpHandler } from '@modelcontextprotocol/server';
@@ -21,7 +30,7 @@ import {
 import { UiStore } from '../ui/uiStore.js';
 import { handleUiRequest } from '../ui/htmxRouter.js';
 import { runWithPrincipal } from '../auth/authContext.js';
-import { ROOT_ADMIN_PRINCIPAL, type AuthPrincipal } from '../auth/authTypes.js';
+import { ROOT_ADMIN_PRINCIPAL, canReadPhysicalTable, type AuthPrincipal } from '../auth/authTypes.js';
 import {
   handleRestApiRequest,
   MAX_API_BODY_BYTES,
@@ -114,7 +123,11 @@ async function forwardNodeToWebHandler(
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0 && !res.destroyed) {
-          res.write(value);
+          if (!res.write(value)) await new Promise<void>((resolve,reject)=>{
+            const done=()=>{res.off('drain',done);res.off('close',done);res.off('error',failed);resolve();};
+            const failed=(error:Error)=>{res.off('drain',done);res.off('close',done);reject(error);};
+            res.once('drain',done);res.once('close',done);res.once('error',failed);
+          });
         }
       }
     } finally {
@@ -152,6 +165,7 @@ export interface StartHttpServerOptions {
   allowedHosts?: string[];
   allowedOrigins?: string[];
   apiToken?: string;
+  navigationOrigin?: string;
   onError?: (error: Error) => void;
 }
 
@@ -238,10 +252,14 @@ export async function startHttpServer(
     new AirtableEngine(options.store, options.hub, options.onError);
   const authStore = options.authStore ?? new AuthStore(options.store.getDriver());
   const oauthStore = new OAuthStore(options.store.getDriver());
+  options.store.setRootAuthorizationEpoch(options.apiToken?createHash('sha256').update(options.apiToken,'utf8').digest('hex'):undefined);
   const uiStore = options.uiStore ?? new UiStore(options.store.getDriver());
 
+  const publicHost=options.allowedHosts?.map(extractHostname).find(h=>h!=='localhost'&&h!=='127.0.0.1');
+  const navigationOrigin=options.navigationOrigin??process.env.AGENTBASE_PUBLIC_ORIGIN??(publicHost?`https://${publicHost}`:`http://${host}:${port}`);
+  const navigationStreams=new NavigationStreams(navigationOrigin,options.hub,p=>readNavigation(options.store,airtable,p),p=>options.store.currentPrincipal(p),30*60_000,(p,table)=>canReadPhysicalTable(p,table)&&canPerform(p,'events',{physicalTable:table}));
   const mcpHandler = createMcpHandler(
-    () => createSqliteMcpServer(options.store, options.hub, { airtable, authStore, uiStore }),
+    () => createSqliteMcpServer(options.store, options.hub, { airtable, authStore, uiStore, navigationStreams }),
     {
       bus: options.hub.bus,
       legacy: 'stateless',
@@ -269,7 +287,41 @@ export async function startHttpServer(
       ? originValidation(normalizedOriginHosts)
       : localhostOriginValidation();
 
+  const webhookManager = getWebhookManager(options.store, options.hub, airtable, authStore);
+  const webhookOutbox = startWebhookOutbox(options.store, options.hub, { onError: options.onError });
+  const publishedApis=getApiPublications(options.store,airtable,options.hub,authStore);
+  const teamChat=getChat(options.store,options.hub,authStore);teamChat.start();
+  let shuttingDown = false;
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (shuttingDown) { res.writeHead(503, { 'retry-after': '5' }); res.end(); req.resume(); return; }
+    if((req.url??'').split('?')[0]===CHAT_STREAM_PATH){
+      if(!validateHost(req,res))return;
+      const origin=typeof req.headers.origin==='string'?req.headers.origin:undefined;let trusted=!origin;
+      if(origin){try{const u=new URL(origin);trusted=Boolean(matchAllowedOrigin?.(origin))||(u.protocol==='https:'&&u.hostname.endsWith('.web-sandbox.oaiusercontent.com'));}catch{}}
+      if(!trusted){res.writeHead(403);res.end();return;}if(origin)applyCorsHeaders(res,origin);
+      teamChat.stream(req,res,new URL(req.url!,navigationOrigin));return;
+    }
+    // A separately authenticated metadata-only stream. Do not broaden API CORS.
+    if((req.url??'').split('?')[0]==='/agentbase/navigation/stream'){
+      if(!validateHost(req,res))return;
+      const origin=typeof req.headers.origin==='string'?req.headers.origin:undefined;
+      let trusted=!origin;
+      if(origin){try{const u=new URL(origin);trusted=Boolean(matchAllowedOrigin?.(origin))||(u.protocol==='https:'&&u.hostname.endsWith('.web-sandbox.oaiusercontent.com'));}catch{}}
+      if(!trusted){res.writeHead(403);res.end();return;}
+      if(origin)applyCorsHeaders(res,origin);
+      navigationStreams.handle(req,res,new URL(req.url!,navigationOrigin));return;
+    }
+    if((req.url??'').split('?')[0].startsWith(PUBLISHED_API_PREFIX)){
+      if(!validateHost(req,res))return;
+      const peer=req.socket.remoteAddress,local=['127.0.0.1','::1','::ffff:127.0.0.1'].includes(peer??'');
+      const scheme=local&&req.headers['x-forwarded-proto']==='https'?'https':'http';
+      let apiUrl:URL;try{apiUrl=new URL(req.url!,`${scheme}://${req.headers.host??host}`);}catch{res.writeHead(400);res.end();return;}
+      void forwardNodeToWebHandler(req,res,apiUrl,web=>publishedApis.handle(web,token=>{
+        if(options.apiToken&&constantTimeTokenMatch(token,options.apiToken))return ROOT_ADMIN_PRINCIPAL;
+        if(token.startsWith(OAUTH_TOKEN_PREFIX))return oauthStore.authenticateAccessToken(token,authStore,options.apiToken?createHash('sha256').update(options.apiToken,'utf8').digest('hex'):undefined,apiUrl.origin+'/mcp');
+        return authStore.authenticateToken(token);
+      })).catch(()=>{if(!res.headersSent)res.writeHead(500,{'content-type':'application/json'});if(!res.writableEnded)res.end(JSON.stringify({error:'ApiUnavailable'}));});return;
+    }
     if (!validateHost(req, res) || !validateOrigin(req, res)) {
       return;
     }
@@ -336,6 +388,11 @@ export async function startHttpServer(
         }),
       );
       return;
+    }
+
+    if (reqUrl.pathname.startsWith(INCOMING_PREFIX)) {
+      const id = reqUrl.pathname.slice(INCOMING_PREFIX.length);
+      void handleIncomingWebhook(req, res, id, webhookManager); return;
     }
 
     const rootSecretFp = options.apiToken
@@ -415,6 +472,14 @@ export async function startHttpServer(
       principal = ROOT_ADMIN_PRINCIPAL;
     }
 
+    if (principal && rawBearer) {
+      principal = {...principal, resolveCurrent: () => {
+        if (options.apiToken && constantTimeTokenMatch(rawBearer, options.apiToken)) return ROOT_ADMIN_PRINCIPAL;
+        return rawBearer.startsWith(OAUTH_TOKEN_PREFIX)
+          ? oauthStore.authenticateAccessToken(rawBearer, authStore, rootSecretFp, `${reqUrl.origin}/mcp`)
+          : authStore.authenticateToken(rawBearer);
+      }};
+    }
     if (isUiRoute) {
       void forwardNodeToWebHandler(req, res, reqUrl, (webReq) =>
         handleUiRequest(webReq, {
@@ -449,11 +514,11 @@ export async function startHttpServer(
         status: 'ok',
         protocolRevision: '2026-07-28',
         extensions: ['io.modelcontextprotocol/events'],
-        tables: options.store.listTables().length,
-        bases: airtable.listBases().length,
-        views: airtable.listViews().length,
-        activeSubscriptions: options.store.listSubscriptions().length,
-        latestEventSeq: options.store.getLatestSeq(),
+        tables: hasUnrestrictedTableScope(effectivePrincipal,['read','events'])?options.store.listTables().length:undefined,
+        bases: hasUnrestrictedTableScope(effectivePrincipal,['read','events'])?airtable.listBases().length:undefined,
+        views: hasUnrestrictedTableScope(effectivePrincipal,['read','events'])?airtable.listViews().length:undefined,
+        activeSubscriptions: hasUnrestrictedTableScope(effectivePrincipal,['read','events'])?options.store.listSubscriptions().length:undefined,
+        latestEventSeq: hasUnrestrictedTableScope(effectivePrincipal,['read','events'])?options.store.getLatestSeq():undefined,
       };
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
@@ -482,7 +547,7 @@ export async function startHttpServer(
     }
 
     if (reqUrl.pathname === '/mcp') {
-      void runWithPrincipal(effectivePrincipal, () => nodeMcpHandler(req, res)).catch((err) => {
+      void runWithPrincipal(effectivePrincipal, () => runWithApiHttpContext({origin:new URL(navigationOrigin).port==='0'?reqUrl.origin:navigationOrigin,bearer:rawBearer??undefined},()=>nodeMcpHandler(req,res))).catch((err) => {
         options.onError?.(err instanceof Error ? err : new Error(String(err)));
         if (!res.headersSent) {
           res.writeHead(500, { 'content-type': 'application/json' });
@@ -530,10 +595,16 @@ export async function startHttpServer(
     close: async () => {
       if (closed) return;
       closed = true;
+      shuttingDown = true;
+      // Stop incoming connections before draining durable outbound work.
+      server.closeAllConnections?.();
+      await mcpHandler.close();
       if (ownsAirtable) {
         airtable.dispose();
       }
-      await mcpHandler.close();
+      await webhookOutbox.close();
+      navigationStreams.close();
+      await teamChat.close();
       server.closeAllConnections?.();
       if (server.listening) {
         await new Promise<void>((resolve, reject) => {

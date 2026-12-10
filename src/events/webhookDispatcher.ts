@@ -1,3 +1,4 @@
+import { isVaultReference, deliverVaultWebhook } from '../vault/vaultClient.js';
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { EventOccurrence, EventSubscription } from '../types.js';
 
@@ -156,13 +157,13 @@ function isCloudflareWorkerRuntime(): boolean {
   );
 }
 
-async function assertResolvedHostPublicInNode(hostname: string): Promise<void> {
+async function resolvePublicHostInNode(hostname: string): Promise<Array<{address:string;family:number}>> {
   if (isCloudflareWorkerRuntime()) {
-    return;
+    throw new Error('El transporte de webhooks con DNS fijado requiere el runtime Node.');
   }
   const cleanHost = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (IPV4_RE.test(cleanHost) || cleanHost.includes(':')) {
-    return;
+    return [{address:cleanHost,family:cleanHost.includes(':')?6:4}];
   }
   const dns = await import('node:dns/promises');
   const records = await dns.lookup(cleanHost, { all: true });
@@ -176,6 +177,32 @@ async function assertResolvedHostPublicInNode(hostname: string): Promise<void> {
       );
     }
   }
+  return records;
+}
+
+/** One resolution, one validated address set, original hostname for TLS and Host. */
+export async function requestWebhook(url:URL, body:string, headers:Record<string,string>, options?:WebhookDispatchOptions):Promise<Response> {
+  const signal=AbortSignal.timeout(options?.timeoutMs??5000);
+  if(options?.allowPrivate) return fetch(url,{method:'POST',headers,body,redirect:'manual',signal});
+  const records=await Promise.race([resolvePublicHostInNode(url.hostname),new Promise<never>((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))]);
+  signal.throwIfAborted();
+  const https=await import('node:https');
+  const {Readable}=await import('node:stream');
+  const chosen=records[0];
+  return new Promise<Response>((resolve,reject)=>{
+    const req=https.request(url,{method:'POST',headers,agent:false,signal,lookup:(_hostname,opts,callback)=>{
+      if(opts.all) callback(null,[chosen]);
+      else callback(null,chosen.address,chosen.family);
+    }},res=>{
+      try{
+        const responseHeaders=new Headers(),status=res.statusCode??502;
+        for(const [name,value] of Object.entries(res.headers)) if(value!==undefined) responseHeaders.set(name,Array.isArray(value)?value.join(', '):String(value));
+        const noBody=[204,205,304].includes(status);if(noBody)res.resume();
+        resolve(new Response(noBody?null:Readable.toWeb(res) as ReadableStream<Uint8Array>,{status,headers:responseHeaders}));
+      }catch(error){res.destroy();reject(error);}
+    });
+    req.once('error',reject);req.end(body);
+  });
 }
 
 export function validateWebhookUrl(
@@ -297,6 +324,22 @@ export interface WebhookDispatchOptions {
   allowPrivate?: boolean;
   allowHttp?: boolean;
   onError?: (error: Error) => void;
+  onResponse?: (status: number) => void;
+}
+
+export class WebhookHttpError extends Error {
+  readonly retryable: boolean;
+  constructor(public readonly status: number, public readonly retryAfterMs?: number) {
+    super(status >= 300 && status < 400 ? `Webhook delivery rejected redirect status ${status}.` : `Webhook delivery failed with HTTP status ${status}`);
+    this.name = 'WebhookHttpError';
+    this.retryable = status >= 500 || [408, 425, 429].includes(status);
+  }
+}
+
+function retryAfterMs(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Number.isFinite(ms) ? Math.min(86_400_000, Math.max(0, ms)) : undefined;
 }
 
 export async function dispatchSignedWebhook(
@@ -310,28 +353,15 @@ export async function dispatchSignedWebhook(
     allowHttp: options?.allowHttp,
   });
 
-  if (!options?.allowPrivate) {
-    await assertResolvedHostPublicInNode(validated.hostname);
-  }
-
-  const response = await fetch(validated.toString(), {
-    method: 'POST',
-    headers,
-    body,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(options?.timeoutMs ?? 5000),
-  });
+  const response = await requestWebhook(validated,body,headers,options);
 
   try {
+    options?.onResponse?.(response.status);
     if (response.status >= 300 && response.status < 400) {
-      throw new Error(
-        `Webhook delivery to ${validated.hostname} rejected redirect status ${response.status}.`,
-      );
+      throw new WebhookHttpError(response.status);
     }
     if (!response.ok) {
-      throw new Error(
-        `Webhook delivery to ${validated.hostname} failed with status ${response.status}`,
-      );
+      throw new WebhookHttpError(response.status, retryAfterMs(response.headers.get('retry-after')));
     }
   } finally {
     await response.body?.cancel().catch(() => {});
@@ -356,9 +386,6 @@ export async function verifyStandardWebhookCallback(opts: {
   if (validated.hash) {
     throw new Error('Webhook URL must not include fragments.');
   }
-  if (!opts.allowPrivate) {
-    await assertResolvedHostPublicInNode(validated.hostname);
-  }
 
   const challenge = randomUUID();
   const messageId = `verify_${randomUUID()}`;
@@ -366,19 +393,13 @@ export async function verifyStandardWebhookCallback(opts: {
   const payload = JSON.stringify({ type: 'verification', challenge });
   const signature = signStandardWebhook(opts.secret, messageId, timestampSec, payload);
 
-  const response = await fetch(validated.toString(), {
-    method: 'POST',
-    redirect: 'manual',
-    signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000),
-    headers: {
+  const response = await requestWebhook(validated,payload,{
       'content-type': 'application/json',
       'webhook-id': messageId,
       'webhook-timestamp': String(timestampSec),
       'webhook-signature': signature,
       'x-mcp-subscription-id': opts.subscriptionId,
-    },
-    body: payload,
-  });
+    }, {...opts,timeoutMs:opts.timeoutMs??10_000});
 
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel().catch(() => {});
@@ -444,17 +465,22 @@ export async function deliverWebhook(
     return false;
   }
 
+  if (isVaultReference(subscription.webhookSecret)) {
+    try { return await deliverVaultWebhook(subscription, occurrence, options?.onResponse); } catch { options?.onError?.(new Error('Vault no pudo entregar el evento.')); return false; }
+  }
+
   let body: string;
   let headers: Record<string, string>;
 
   if (subscription.webhookSecret && isStandardWebhookSecret(subscription.webhookSecret)) {
     const timestampSec = Math.floor(Date.now() / 1000);
     body = JSON.stringify({
+      ...(occurrence.volatile?{volatile:true}:{}),
       eventId: occurrence.eventId,
       name: occurrence.name,
       timestamp: occurrence.timestamp,
       data: occurrence.data,
-      cursor: occurrence.cursor,
+      cursor: occurrence.volatile?null:occurrence.cursor,
     });
     headers = {
       'content-type': 'application/json',

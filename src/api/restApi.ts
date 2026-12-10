@@ -1,3 +1,6 @@
+import {hasUnrestrictedTableScope} from '../auth/authTypes.js';
+import {BoundedSseQueue} from '../events/boundedSse.js';
+import { publicAutomationValue } from '../airtable/publicAutomation.js';
 import { ZodError } from 'zod';
 import {
   CrudOperationSchema,
@@ -39,7 +42,7 @@ export interface RestApiDeps {
   uiStore?: UiStore;
 }
 
-class ApiHttpError extends Error {
+export class ApiHttpError extends Error {
   constructor(
     public readonly status: number,
     message: string,
@@ -55,7 +58,7 @@ const DEFAULT_API_HEADERS: Record<string, string> = {
 };
 
 function apiJson(data: unknown, status = 200): Response {
-  return new Response(JSON.stringify(data, null, 2), {
+  return new Response(JSON.stringify(publicAutomationValue(data), null, 2), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
@@ -268,7 +271,7 @@ export function parsePagination(url: URL): {
   return { limit, offset, expandLinks, visibleFields };
 }
 
-async function readApiJsonBody(
+export async function readApiJsonBody(
   request: Request,
   maxBytes = MAX_API_BODY_BYTES,
 ): Promise<Record<string, unknown>> {
@@ -348,9 +351,8 @@ function assertRestExpandLinks(
   tableSlug: string,
   expandLinks?: boolean,
 ): void {
-  if (!expandLinks) return;
-  for (const targetTable of airtable.getLinkTargetTables(baseId, tableSlug)) {
-    assertPermission(principal, 'read', { baseId, table: targetTable });
+  for (const target of airtable.getLinkTargets(baseId, tableSlug, Boolean(expandLinks))) {
+    assertPermission(principal, 'read', target);
   }
 }
 
@@ -513,19 +515,28 @@ function handleRestSseStream(request: Request, url: URL, deps: RestApiDeps): Res
 
   const encoder = new TextEncoder();
   let cleanupFn: (() => void) | undefined;
-  let lastSeq = cursor ? decodeCursor(cursor) : store.getLatestSeq();
-  let latestCursor = cursor ?? encodeCursor(lastSeq);
+  let output:BoundedSseQueue|undefined;
+  let lastSeq = cursor ? store.decodeEventCursor(cursor,{principal,table,operations,filters,changedFields}) : store.getLatestSeq();
+  let latestCursor = cursor ?? store.encodeEventCursor(lastSeq,{principal,table,operations,filters,changedFields});
   let replaying = true;
   const pendingLive: EventOccurrence[] = [];
   let sendFrameRef: ((eventName: string, payload: unknown, id?: string) => void) | undefined;
 
   const emitIfAllowed = (occurrence: EventOccurrence) => {
+    if(!store.isPrincipalScopeCurrent(principal)){output?.abort();return;}
+    if(occurrence.volatile){
+      const p=store.currentPrincipal(principal);if(p&&canPerform(p,'read',{physicalTable:occurrence.data.table})&&canPerform(p,'events',{physicalTable:occurrence.data.table}))sendFrameRef?.('alert',store.presentEventOccurrence(occurrence,{principal:p,table,operations,filters,changedFields}));
+      return;
+    }
     const occSeq = decodeCursor(occurrence.cursor);
     if (occSeq <= lastSeq) return;
     lastSeq = occSeq;
-    if (canReadPhysicalTable(principal, occurrence.data.table)) {
-      latestCursor = occurrence.cursor;
-      sendFrameRef?.('db_event', occurrence, occurrence.cursor);
+    const current=store.currentPrincipal(principal);
+    if (!current) {output?.abort();return;}
+    if (canReadPhysicalTable(current, occurrence.data.table) && canPerform(current,'events',{physicalTable:occurrence.data.table})) {
+      const visible=store.presentEventOccurrence(occurrence,{principal,table,operations,filters,changedFields});
+      latestCursor = visible.cursor;
+      sendFrameRef?.('db_event', visible, visible.cursor);
     }
   };
 
@@ -553,16 +564,22 @@ function handleRestSseStream(request: Request, url: URL, deps: RestApiDeps): Res
     start(controller) {
       let closed = false;
       let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+      const authorized=()=>{const p=store.currentPrincipal(principal);return !!p&&store.isPrincipalScopeCurrent(principal)&&canPerform(p,'events',table==='*'?undefined:{physicalTable:table})&&(table==='*'||canPerform(p,'read',{physicalTable:table}));};
+      output=new BoundedSseQueue(controller,authorized,()=>cleanup());
 
       const sendFrame = (eventName: string, payload: unknown, id?: string) => {
         if (closed) return;
+        const current=store.currentPrincipal(principal);
+        if(!current || !store.isPrincipalScopeCurrent(principal) || !canPerform(current,'events',table==='*'?undefined:{physicalTable:table}) || (table!=='*'&&!canPerform(current,'read',{physicalTable:table}))) {try{controller.error(new Error('Credencial revocada o expirada.'));}finally{cleanup();}return;}
         const lines: string[] = [];
         if (id) lines.push(`id: ${id}`);
         lines.push(`event: ${eventName}`);
         lines.push(`data: ${JSON.stringify(payload)}`);
         lines.push('', '');
         try {
-          controller.enqueue(encoder.encode(lines.join('\n')));
+          const chunk=encoder.encode(lines.join('\n'));
+          const occurrence=eventName==='db_event'?payload as EventOccurrence:undefined;
+          output!.write(chunk,()=>{const p=store.currentPrincipal(principal);return !occurrence||!!p&&canPerform(p,'read',{physicalTable:occurrence.data.table})&&canPerform(p,'events',{physicalTable:occurrence.data.table});});
         } catch {
           cleanup();
         }
@@ -579,7 +596,7 @@ function handleRestSseStream(request: Request, url: URL, deps: RestApiDeps): Res
         unsubscribe();
         request.signal?.removeEventListener('abort', cleanup);
         try {
-          controller.close();
+          output?.close();
         } catch {
           // Stream already closed
         }
@@ -592,6 +609,7 @@ function handleRestSseStream(request: Request, url: URL, deps: RestApiDeps): Res
         let replayCursor = cursor;
         for (let batchIdx = 0; batchIdx < 10 && !closed; batchIdx++) {
           const backlog = store.pollEvents({
+            principal:store.currentPrincipal(principal)??principal,
             table,
             operations,
             filters,
@@ -602,17 +620,21 @@ function handleRestSseStream(request: Request, url: URL, deps: RestApiDeps): Res
           for (const occ of backlog.occurrences) {
             emitIfAllowed(occ);
           }
-          if (backlog.truncated || (batchIdx === 9 && backlog.hasMore)) {
+          latestCursor=backlog.cursor;
+          lastSeq=store.decodeEventCursor(backlog.cursor,{principal,table,operations,filters,changedFields});
+          if (batchIdx === 9 && backlog.hasMore) {
             sendFrame('truncated', { cursor: latestCursor }, latestCursor);
-            break;
+            cleanup();
+            return;
           }
-          if (!backlog.hasMore || backlog.occurrences.length === 0) {
+          if (!backlog.hasMore || backlog.cursor === replayCursor) {
             break;
           }
           replayCursor = backlog.cursor;
         }
       }
 
+      if(cursor&&latestCursor!==cursor)sendFrame('checkpoint',{cursor:latestCursor},latestCursor);
       for (const occ of pendingLive) {
         emitIfAllowed(occ);
       }
@@ -627,10 +649,9 @@ function handleRestSseStream(request: Request, url: URL, deps: RestApiDeps): Res
 
       request.signal?.addEventListener('abort', cleanup, { once: true });
     },
-    cancel() {
-      cleanupFn?.();
-    },
-  });
+    pull(){output?.pull();},
+    cancel() {output?.cancel();cleanupFn?.();},
+  }, {highWaterMark:0});
 
   return new Response(stream, {
     status: 200,
@@ -650,6 +671,8 @@ export async function handleRestApiRequest(
     const url = new URL(request.url);
     const method = request.method.toUpperCase();
     const { store, airtable, principal } = deps;
+    if(!store.isPrincipalScopeCurrent(principal))throw new ApiHttpError(401,'La credencial o su alcance cambió durante la petición.');
+    const readAuthorizedBody=async(maxBytes?:number)=>{const body=await readApiJsonBody(request,maxBytes);if(!store.isPrincipalScopeCurrent(principal))throw new ApiHttpError(401,'La credencial o su alcance cambió durante la petición.');return body;};
 
     const rawSubPath = url.pathname.replace(/^\/api\/v1/, '') || '/';
     const segments = rawSubPath
@@ -703,6 +726,7 @@ export async function handleRestApiRequest(
         : undefined;
 
       const polled = store.pollEvents({
+        principal,
         table,
         operations,
         filters,
@@ -711,14 +735,11 @@ export async function handleRestApiRequest(
         ack: false,
       });
       const occurrences = polled.occurrences.filter((o) =>
-        canReadPhysicalTable(principal, o.data.table),
+        canReadPhysicalTable(principal, o.data.table) && canPerform(principal,'events',{physicalTable:o.data.table}),
       );
-      const safeCursor =
-        occurrences.length > 0
-          ? occurrences[occurrences.length - 1].cursor
-          : (cursor ?? encodeCursor(0));
+      const safeCursor = polled.cursor;
       return apiJson({
-        occurrences,
+        occurrences:occurrences.map(event=>store.presentEventOccurrence(event,{principal,table,operations,filters})),
         cursor: safeCursor,
         hasMore: polled.hasMore,
         truncated: polled.truncated,
@@ -854,7 +875,7 @@ export async function handleRestApiRequest(
 
       // POST /api/v1/bases/:baseId/import
       if (method === 'POST' && segments.length === 3 && segments[2] === 'import') {
-        const body = await readApiJsonBody(request, MAX_IMPORT_API_BODY_BYTES);
+        const body = await readAuthorizedBody(MAX_IMPORT_API_BODY_BYTES);
         const rawSnapshot =
           Object.prototype.hasOwnProperty.call(body, 'snapshot')
             ? body.snapshot
@@ -956,7 +977,7 @@ export async function handleRestApiRequest(
         if (method === 'POST' && segments.length === 5 && segments[4] === 'upsert') {
           assertPermission(principal, 'create', { baseId, table: tableSlug });
           assertPermission(principal, 'update', { baseId, table: tableSlug });
-          const body = await readApiJsonBody(request);
+          const body = await readAuthorizedBody();
           const matchFields = Array.isArray(body.matchFields)
             ? body.matchFields.map(String)
             : [];
@@ -1037,7 +1058,7 @@ export async function handleRestApiRequest(
 
           if (method === 'POST') {
             assertPermission(principal, 'create', { baseId, table: tableSlug });
-            const body = await readApiJsonBody(request);
+            const body = await readAuthorizedBody();
             const { data, expandLinks } = extractRecordData(body);
             assertRestExpandLinks(airtable, principal, baseId, tableSlug, expandLinks);
             const res = airtable.createRecord(baseId, tableSlug, data, { expandLinks });
@@ -1061,7 +1082,7 @@ export async function handleRestApiRequest(
 
           if (method === 'PATCH' || method === 'PUT') {
             assertPermission(principal, 'update', { baseId, table: tableSlug });
-            const body = await readApiJsonBody(request);
+            const body = await readAuthorizedBody();
             const { data, expandLinks } = extractRecordData(body);
             assertRestExpandLinks(airtable, principal, baseId, tableSlug, expandLinks);
             const res = airtable.updateRecord(baseId, tableSlug, rowId, data, { expandLinks });
@@ -1091,7 +1112,7 @@ export async function handleRestApiRequest(
           }
           if (method === 'POST') {
             assertPermission(principal, 'create', { baseId, table: tableSlug });
-            const body = await readApiJsonBody(request);
+            const body = await readAuthorizedBody();
             const text = typeof body.body === 'string' ? body.body.trim() : '';
             if (!text) {
               return apiJson({ ok: false, error: 'BadRequest', message: 'El campo "body" es requerido.' }, 400);
@@ -1147,10 +1168,10 @@ export async function handleRestApiRequest(
 
         if (method === 'POST') {
           assertPermission(principal, 'create', { physicalTable: table });
-          const body = await readApiJsonBody(request);
+          const body = await readAuthorizedBody();
           const { data } = extractRecordData(body);
           const res = store.createRecord(table, data);
-          return apiJson({ row: res.row, eventId: res.event.eventId, seq: res.event.seq }, 201);
+          return apiJson({ row:res.row,eventId:res.event.eventId,seq:hasUnrestrictedTableScope(principal,['read','events'])?res.event.seq:undefined,cursor:store.encodeEventCursor(res.event.seq,{principal,table}) },201);
         }
       }
 
@@ -1168,7 +1189,7 @@ export async function handleRestApiRequest(
 
         if (method === 'PATCH' || method === 'PUT') {
           assertPermission(principal, 'update', { physicalTable: table });
-          const body = await readApiJsonBody(request);
+          const body = await readAuthorizedBody();
           const { data } = extractRecordData(body);
           const res = store.updateRecords(table, { id, data });
           if (res.updatedCount === 0) {

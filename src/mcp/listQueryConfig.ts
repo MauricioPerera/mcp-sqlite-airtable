@@ -1,0 +1,5 @@
+import * as z from 'zod/v4';
+export const QueryFilter=z.object({field:z.string().min(1),operator:z.enum(['eq','neq','contains','gt','gte','lt','lte','has','not_has','is_empty','is_not_empty']),value:z.union([z.string().max(1000),z.number().finite(),z.boolean(),z.null()]).optional()}).strict();
+export const QuerySort=z.object({field:z.string().min(1),direction:z.enum(['asc','desc'])}).strict();
+export const ListQuery=z.object({search:z.string().max(300).optional(),filters:z.array(QueryFilter).max(8).optional(),sorts:z.array(QuerySort).max(3).optional()}).strict();
+export const QueryControls=z.object({searchEnabled:z.boolean().optional(),filtersEnabled:z.boolean().optional(),sortEnabled:z.boolean().optional(),searchFields:z.array(z.string()).max(80).optional(),filterFields:z.array(z.string()).max(80).optional(),sortFields:z.array(z.string()).max(80).optional(),searchPlaceholder:z.string().max(150).optional(),defaultFilters:z.array(QueryFilter).max(8).optional(),defaultSort:z.array(QuerySort).max(3).optional(),pageSize:z.number().int().min(1).max(100).optional()}).strict();

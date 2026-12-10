@@ -1,3 +1,14 @@
+import {attachChatTools} from './chatTools.js';
+import {attachApiTools} from './apiTools.js';
+import { attachVaultTools } from './vaultTools.js';
+import { isVaultReference } from '../vault/vaultClient.js';
+import { attachUserAdminSurface } from './userAdminSurface.js';
+import { attachWebhookTools } from './webhookTools.js';
+import type {NavigationStreams} from './navigationStreams.js';
+import { attachSavedViews } from './savedViews.js';
+import { attachListQueries } from './listQueries.js';
+import { attachEntryForms } from './entryForms.js';
+import { attachRecoveryTools } from './recoveryTools.js';
 import * as z from 'zod/v4';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
 import {
@@ -26,6 +37,10 @@ import { attachAuthTools } from './authTools.js';
 import { attachEventsExtension } from './eventsExtension.js';
 import { attachAirtableSurface } from './airtableTools.js';
 import { attachUiSurface } from './uiTools.js';
+import { attachAppSurface } from './appSurface.js';
+import { attachListPresentation } from './listPresentation.js';
+import { attachRecordPresentation } from './recordPresentation.js';
+import { attachContentSurface } from './contentSurface.js';
 import type { UiStore } from '../ui/uiStore.js';
 import { validateWebhookUrl } from '../events/webhookDispatcher.js';
 
@@ -42,7 +57,9 @@ function jsonResult<T extends Record<string, unknown>>(output: T) {
 }
 
 export interface CreateSqliteMcpServerOptions {
+  runtime?: 'node'|'worker';
   trackLiveServer?: boolean;
+  navigationStreams?: NavigationStreams;
   airtable?: AirtableEngine;
   authStore?: AuthStore;
   uiStore?: UiStore;
@@ -54,8 +71,12 @@ export function createSqliteMcpServer(
   hub: EventHub,
   options?: CreateSqliteMcpServerOptions,
 ): McpServer {
-  const getPrincipal = (): AuthPrincipal =>
-    options?.principal ?? getActivePrincipal(ROOT_ADMIN_PRINCIPAL);
+  const getPrincipal = (): AuthPrincipal => {
+    const original = options?.principal ?? getActivePrincipal(ROOT_ADMIN_PRINCIPAL);
+    const current = store.currentPrincipal(original);
+    if (!current) throw new Error('Credencial revocada o expirada.');
+    return original.resolveCurrent ? {...current,resolveCurrent:original.resolveCurrent} : current;
+  };
 
   const mcp = new McpServer(
     {
@@ -99,14 +120,31 @@ export function createSqliteMcpServer(
     return {};
   });
 
+  if(options?.runtime!=='worker') {
+  attachAppSurface(mcp, store, getPrincipal, options?.airtable, options?.navigationStreams?.origin);
+  if(options?.navigationStreams)mcp.registerTool('agentbase_navigation_connect',{title:'Conectar navegación en vivo',description:'Canal SSE de metadatos de navegación para la UI; no crea ni modifica suscripciones de datos.',inputSchema:z.object({}),annotations:{readOnlyHint:true,destructiveHint:false},_meta:{ui:{visibility:['app']}}},async()=>({content:[],structuredContent:{transport:'sse'},_meta:{navigationStream:options.navigationStreams!.issue(getPrincipal())}}));
+  attachEntryForms(mcp, store, getPrincipal, options?.airtable);
+  attachSavedViews(mcp, store, hub, getPrincipal, options?.airtable);
+  attachListQueries(mcp, store, getPrincipal, options?.airtable);
+  attachListPresentation(mcp, store, hub, getPrincipal, options?.airtable);
+  attachRecordPresentation(mcp, store, hub, getPrincipal, options?.airtable);
+  attachRecoveryTools(mcp, store, hub, getPrincipal, options?.airtable);
+  attachWebhookTools(mcp, store, hub, getPrincipal, options?.airtable, options?.authStore, options?.navigationStreams?.origin);
+
+  }
   // SEP-3415 Events Extension (io.modelcontextprotocol/events)
   attachEventsExtension(mcp, store, hub, getPrincipal);
+  if(options?.runtime!=='worker')attachChatTools(mcp,store,hub,options?.authStore,getPrincipal);
 
   // Gestión de usuarios y permisos (auth_*)
   attachAuthTools(mcp, options?.authStore, getPrincipal);
+  if(options?.runtime!=='worker') attachVaultTools(mcp, store, hub, getPrincipal, options?.airtable, options?.authStore, options?.navigationStreams?.origin);
+  if(options?.airtable&&options.runtime!=='worker')attachApiTools(mcp,store,options.airtable,hub,options.authStore,getPrincipal);
+  if (options?.authStore && options?.runtime!=='worker') attachUserAdminSurface(mcp, store, options.authStore, getPrincipal);
 
   // Capa Airtable Headless (si se provee AirtableEngine)
   if (options?.airtable) {
+    if(options.runtime!=='worker') attachContentSurface(mcp, store, hub, getPrincipal, options.airtable, options.navigationStreams?.origin);
     attachAirtableSurface(mcp, options.airtable, getPrincipal, {
       uiStore: options.uiStore,
       allowPrivateWebhooks: hub.allowPrivateWebhooks,
@@ -158,7 +196,7 @@ export function createSqliteMcpServer(
       assertPermission(p, 'events');
       const visibleEvents = store
         .getRecentEvents(50)
-        .filter((e) => canReadPhysicalTable(p, e.table));
+        .filter((e) => canReadPhysicalTable(p,e.table)&&canPerform(p,'events',{physicalTable:e.table}));
       return {
         contents: [
           {
@@ -166,8 +204,9 @@ export function createSqliteMcpServer(
             mimeType: 'application/json',
             text: JSON.stringify(
               {
-                latestSeq: store.getLatestSeq(),
-                events: visibleEvents,
+                latestSeq: hasUnrestrictedTableScope(p,['read','events'])?store.getLatestSeq():undefined,
+                cursor: store.encodeEventCursor(store.getLatestSeq(),{principal:p}),
+                events: visibleEvents.map(event=>store.presentEventRecord(event,{principal:p})),
               },
               null,
               2,
@@ -191,7 +230,7 @@ export function createSqliteMcpServer(
       assertPermission(p, 'events');
       const visibleSubs = store
         .listSubscriptions()
-        .filter((s) => s.table === '*' || canReadPhysicalTable(p, s.table));
+        .filter((s) => s.table === '*' ? hasUnrestrictedTableScope(p,['read','events']) : canReadPhysicalTable(p,s.table)&&canPerform(p,'events',{physicalTable:s.table}));
       return {
         contents: [
           {
@@ -200,8 +239,7 @@ export function createSqliteMcpServer(
             text: JSON.stringify(
               {
                 subscriptions: visibleSubs.map((s) => ({
-                  ...s,
-                  webhookSecret: s.webhookSecret ? '[REDACTED]' : undefined,
+                  ...store.presentSubscription(s,p),
                 })),
               },
               null,
@@ -289,7 +327,7 @@ export function createSqliteMcpServer(
         return {
           resources: store
             .listSubscriptions()
-            .filter((sub) => sub.table === '*' || canReadPhysicalTable(p, sub.table))
+            .filter((sub) => sub.table === '*' ? hasUnrestrictedTableScope(p,['read','events']) : canReadPhysicalTable(p,sub.table)&&canPerform(p,'events',{physicalTable:sub.table}))
             .map((sub) => ({
               uri: sub.resourceUri,
               name: sub.name ?? `Subscription ${sub.id}`,
@@ -319,11 +357,12 @@ export function createSqliteMcpServer(
         assertPermission(p, 'events');
       }
       const polled = store.pollEvents({
+        principal:p,
         subscriptionId,
         limit: 100,
         ack: false,
       });
-      const visibleEvents = polled.events.filter((ev) => canReadPhysicalTable(p, ev.table));
+      const visibleEvents = polled.events.filter((ev) => canReadPhysicalTable(p, ev.table) && canPerform(p, 'events', {physicalTable:ev.table}));
       return {
         contents: [
           {
@@ -332,10 +371,9 @@ export function createSqliteMcpServer(
             text: JSON.stringify(
               {
                 subscription: {
-                  ...sub,
-                  webhookSecret: sub.webhookSecret ? '[REDACTED]' : undefined,
+                  ...store.presentSubscription(sub,p),
                 },
-                events: visibleEvents,
+                events: visibleEvents.map(event=>store.presentEventRecord(event,{principal:p,subscriptionId})),
                 cursor: polled.cursor,
                 hasMore: polled.hasMore,
               },
@@ -420,6 +458,7 @@ export function createSqliteMcpServer(
   mcp.registerTool(
     'sqlite_drop_table',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Drop SQLite Table',
       description: 'Drops a user SQLite table.',
       inputSchema: z.object({
@@ -465,7 +504,8 @@ export function createSqliteMcpServer(
       outputSchema: z.object({
         row: z.record(z.string(), z.unknown()),
         eventId: z.string(),
-        seq: z.number(),
+        seq: z.number().optional(),
+        cursor:z.string(),
       }),
     },
     async ({ table, data }) => {
@@ -474,7 +514,8 @@ export function createSqliteMcpServer(
       return jsonResult({
         row: res.row,
         eventId: res.event.eventId,
-        seq: res.event.seq,
+        seq: hasUnrestrictedTableScope(getPrincipal(),['read','events'])?res.event.seq:undefined,
+        cursor:store.encodeEventCursor(res.event.seq,{principal:getPrincipal(),table}),
       });
     },
   );
@@ -573,6 +614,7 @@ export function createSqliteMcpServer(
   mcp.registerTool(
     'sqlite_delete_records',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Delete SQLite Records',
       description:
         'Deletes record(s) matching id and/or filters and emits delete events with before snapshots.',
@@ -687,6 +729,8 @@ export function createSqliteMcpServer(
     },
     async (input) => {
       const p = getPrincipal();
+      if(input.webhookUrl&&!hub.supportsManagedWebhooks)throw new Error('Los webhooks requieren el runtime Node.');
+      if (isVaultReference(input.webhookSecret)) throw new Error('Las referencias vault y los webhooks administrados requieren sus herramientas dedicadas.');
       if (input.table !== '*') {
         assertPermission(p, 'events', { physicalTable: input.table });
         assertPermission(p, 'read', { physicalTable: input.table });
@@ -704,6 +748,8 @@ export function createSqliteMcpServer(
           }).toString()
         : undefined;
       const sub = store.createSubscription({
+        ownerId: p.id,
+        authorizationId:p.authorizationId,
         name: input.name,
         table: input.table,
         operations: input.operations,
@@ -717,10 +763,9 @@ export function createSqliteMcpServer(
       hub.notifyResourcesListChanged();
       return jsonResult({
         subscription: {
-          ...sub,
-          webhookSecret: sub.webhookSecret ? '[REDACTED]' : undefined,
+          ...store.presentSubscription(sub,getPrincipal()),
         },
-        cursor: encodeCursor(sub.lastSeq),
+        cursor: store.encodeEventCursor(sub.lastSeq,{principal:getPrincipal(),subscriptionId:sub.id}),
       });
     },
   );
@@ -728,6 +773,7 @@ export function createSqliteMcpServer(
   mcp.registerTool(
     'events_unsubscribe',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Unsubscribe from SQLite Events',
       description: 'Removes an active event subscription by ID.',
       inputSchema: z.object({
@@ -741,6 +787,7 @@ export function createSqliteMcpServer(
     async ({ id }) => {
       const p = getPrincipal();
       const sub = store.getSubscription(id);
+      if(sub?.ownerId && sub.ownerId!==p.id&&!p.isRootAdmin)throw new Error('La suscripción pertenece a otra identidad.');
       if (sub && sub.table !== '*') {
         assertPermission(p, 'events', { physicalTable: sub.table });
       } else {
@@ -753,6 +800,13 @@ export function createSqliteMcpServer(
       return jsonResult({ unsubscribed, id });
     },
   );
+
+  mcp.registerTool('events_renew',{title:'Renovar suscripción de recurso',description:'Renueva el lease de una suscripción de recurso propia. No consulta datos; los cambios llegan por push.',inputSchema:z.object({id:z.string().min(1),ttlMs:z.number().int().min(60000).max(86400000).default(3600000)})},async({id,ttlMs})=>{
+    const p=getPrincipal(),sub=store.getSubscription(id);
+    if(!sub||sub.ownerId!==p.id||sub.webhookUrl)throw new Error('La suscripción de recurso no pertenece a esta identidad.');
+    if(!store.isSubscriptionAuthorized(sub))throw new Error('La autorización de la suscripción fue revocada; crea una nueva.');
+    return jsonResult({subscription:store.presentSubscription(store.renewSubscription(id,ttlMs)!,p)});
+  });
 
   mcp.registerTool(
     'events_list_subscriptions',
@@ -771,10 +825,9 @@ export function createSqliteMcpServer(
       assertPermission(p, 'events');
       const subscriptions = store
         .listSubscriptions(includeExpired)
-        .filter((s) => s.table === '*' || canReadPhysicalTable(p, s.table))
+        .filter((s) => s.table === '*' ? hasUnrestrictedTableScope(p,['read','events']) : canReadPhysicalTable(p,s.table)&&canPerform(p,'events',{physicalTable:s.table}))
         .map((s) => ({
-          ...s,
-          webhookSecret: s.webhookSecret ? '[REDACTED]' : undefined,
+          ...store.presentSubscription(s,p),
         }));
       return jsonResult({ subscriptions });
     },
@@ -821,18 +874,15 @@ export function createSqliteMcpServer(
       } else {
         assertPermission(p, 'events');
       }
-      const polled = store.pollEvents(input);
-      const visibleEvents = polled.events.filter((ev) => canReadPhysicalTable(p, ev.table));
+      const polled = store.pollEvents({...input,principal:p});
+      const visibleEvents = polled.events.filter((ev) => canReadPhysicalTable(p, ev.table) && canPerform(p, 'events', {physicalTable:ev.table}));
       const visibleOccs = polled.occurrences.filter((occ) =>
-        canReadPhysicalTable(p, occ.data.table),
+        canReadPhysicalTable(p, occ.data.table) && canPerform(p, 'events', {physicalTable:occ.data.table}),
       );
-      const safeCursor =
-        visibleOccs.length > 0
-          ? visibleOccs[visibleOccs.length - 1].cursor
-          : (input.cursor ?? encodeCursor(0));
+      const safeCursor = polled.cursor;
       return jsonResult({
-        events: visibleEvents as unknown as Array<Record<string, unknown>>,
-        occurrences: visibleOccs as unknown as Array<Record<string, unknown>>,
+        events: visibleEvents.map(event=>store.presentEventRecord(event,{...input,principal:p})),
+        occurrences: visibleOccs.map(event=>store.presentEventOccurrence(event,{...input,principal:p})),
         cursor: safeCursor,
         hasMore: polled.hasMore,
         truncated: polled.truncated,

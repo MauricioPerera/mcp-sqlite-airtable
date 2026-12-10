@@ -1,11 +1,33 @@
 import type { AirtableFieldDefinition, AirtableFieldType } from './types.js';
-import { evaluateFormula } from './formulaEngine.js';
+import { evaluateFormula, extractFormulaFieldRefs } from './formulaEngine.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function isVirtualField(type: AirtableFieldType): boolean {
   return type === 'lookup' || type === 'rollup' || type === 'formula';
+}
+
+/** Resolve formula dependencies before evaluating, independently of display order. */
+export function orderFormulaFields(fields:AirtableFieldDefinition[]):AirtableFieldDefinition[] {
+ const byName=new Map(fields.map(f=>[f.name,f])),visiting=new Set<string>(),done=new Set<string>(),ordered:AirtableFieldDefinition[]=[];
+ const visit=(field:AirtableFieldDefinition)=>{
+  if(done.has(field.name))return;
+  if(visiting.has(field.name))throw new Error(`Ciclo de fórmulas en ${field.name}.`);
+  visiting.add(field.name);
+  for(const ref of extractFormulaFieldRefs(field.options.expression??'')) {
+   const dependency=byName.get(ref);
+   if(!dependency){if(['id','created_at','updated_at'].includes(ref))continue;throw new Error(`La fórmula ${field.name} referencia el campo inexistente ${ref}.`);}
+   if(dependency.type==='formula')visit(dependency);
+  }
+  visiting.delete(field.name);done.add(field.name);ordered.push(field);
+ };
+ for(const field of fields)if(field.type==='formula'&&field.options.expression)visit(field);
+ return ordered;
+}
+/** Convert an already hydrated JSON value to the external JSON-text input contract. */
+export function hydratedFieldInput(type:AirtableFieldType,value:unknown):unknown {
+ return type==='json'&&value!==null&&value!==undefined?JSON.stringify(value):value;
 }
 
 export function fieldTypeToSqliteType(
@@ -24,7 +46,7 @@ export function fieldTypeToSqliteType(
   }
 }
 
-function normalizeLinkIds(raw: unknown, multiple: boolean): string[] {
+export function normalizeLinkIds(raw: unknown, multiple: boolean): string[] {
   if (raw === null || raw === undefined) return [];
   if (Array.isArray(raw)) {
     return raw.map((item) => String(item));
@@ -50,7 +72,7 @@ function normalizeLinkIds(raw: unknown, multiple: boolean): string[] {
 export function validateAndSerializeFieldValue(
   field: AirtableFieldDefinition,
   rawValue: unknown,
-  lookupTargetExists?: (targetTable: string, id: string) => boolean,
+  lookupTargetExists?: (targetTable: string, id: string, targetBaseId?: string) => boolean,
 ): unknown {
   if (rawValue === null || rawValue === undefined) {
     if (field.required) {
@@ -190,17 +212,18 @@ export function validateAndSerializeFieldValue(
       }
       if (lookupTargetExists) {
         for (const targetId of ids) {
-          if (!lookupTargetExists(targetTable, targetId)) {
+          if (!lookupTargetExists(targetTable, targetId, field.options.targetBaseId)) {
             throw new Error(
               `Referencia inválida en "${field.name}": no existe el registro "${targetId}" en "${targetTable}".`,
             );
           }
         }
       }
+      const canonical=ids.map(id=>{const n=Number(id);return Number.isSafeInteger(n)?String(n):id;});
       if (multiple) {
-        return JSON.stringify(ids);
+        return JSON.stringify(canonical);
       }
-      return ids.length === 0 ? null : ids[0];
+      return canonical.length === 0 ? null : canonical[0];
     }
     default:
       return rawValue;
@@ -212,7 +235,7 @@ export function validateAndSerializeRecord(
   input: Record<string, unknown>,
   options: {
     mode: 'create' | 'update';
-    lookupTargetExists?: (targetTable: string, id: string) => boolean;
+    lookupTargetExists?: (targetTable: string, id: string, targetBaseId?: string) => boolean;
   },
 ): Record<string, unknown> {
   const fieldMap = new Map<string, AirtableFieldDefinition>();
@@ -320,6 +343,8 @@ export function hydrateRecords(
     fetchLinkedRows?: (
       targetTable: string,
       ids: string[],
+      targetBaseId?: string,
+      requiredFields?: string[],
     ) => Map<string, Record<string, unknown>>;
     expandLinks?: boolean;
   } = {},
@@ -330,7 +355,7 @@ export function hydrateRecords(
   const linkFields = fields.filter((f) => f.type === 'link');
   const lookupFields = fields.filter((f) => f.type === 'lookup');
   const rollupFields = fields.filter((f) => f.type === 'rollup');
-  const formulaFields = fields.filter((f) => f.type === 'formula');
+  const formulaFields = orderFormulaFields(fields);
 
   // 1. Hydrate physical fields first
   const hydratedRows = rows.map((row) => {
@@ -355,12 +380,14 @@ export function hydrateRecords(
     const neededIdsByTable = new Map<string, Set<string>>();
 
     for (const lf of linkFields) {
+      if(!options.expandLinks&&![...lookupFields,...rollupFields].some(field=>field.options.linkField===lf.name))continue;
       const targetTable = lf.options.targetTable;
       if (!targetTable) continue;
-      let idSet = neededIdsByTable.get(targetTable);
+      const targetKey = JSON.stringify([lf.options.targetBaseId ?? '',targetTable]);
+      let idSet = neededIdsByTable.get(targetKey);
       if (!idSet) {
         idSet = new Set<string>();
-        neededIdsByTable.set(targetTable, idSet);
+        neededIdsByTable.set(targetKey, idSet);
       }
       for (const row of hydratedRows) {
         const val = row[lf.name];
@@ -371,14 +398,17 @@ export function hydrateRecords(
       }
     }
 
-    for (const [targetTable, idSet] of neededIdsByTable.entries()) {
+    for (const [targetKey, idSet] of neededIdsByTable.entries()) {
+      const [targetBaseId,targetTable]=JSON.parse(targetKey) as [string,string];
       if (idSet.size > 0) {
         linkedRowsByTable.set(
-          targetTable,
-          options.fetchLinkedRows(targetTable, [...idSet]),
+          targetKey,
+          options.fetchLinkedRows(targetTable, [...idSet], targetBaseId || undefined,options.expandLinks?undefined:[...new Set([...lookupFields,...rollupFields].filter(field=>{
+            const link=fieldMap.get(field.options.linkField??'');return link&&JSON.stringify([link.options.targetBaseId??'',link.options.targetTable])===targetKey;
+          }).map(field=>field.options.targetField).filter((field):field is string=>!!field))]),
         );
       } else {
-        linkedRowsByTable.set(targetTable, new Map());
+        linkedRowsByTable.set(targetKey, new Map());
       }
     }
   }
@@ -388,7 +418,7 @@ export function hydrateRecords(
     const getLinkedObjects = (linkFieldName: string): Record<string, unknown>[] => {
       const lf = fieldMap.get(linkFieldName);
       if (!lf || lf.type !== 'link' || !lf.options.targetTable) return [];
-      const tableMap = linkedRowsByTable.get(lf.options.targetTable);
+      const tableMap = linkedRowsByTable.get(JSON.stringify([lf.options.targetBaseId ?? '',lf.options.targetTable]));
       if (!tableMap) return [];
       const ids = normalizeLinkIds(row[lf.name], Boolean(lf.options.multiple));
       return ids
@@ -488,12 +518,15 @@ export function hydrateRecords(
 // RFC-4180 CSV Serialization & Parsing
 // =========================================================================
 
-function escapeCsvCell(value: unknown): string {
+export const AGENTBASE_CSV_MARKER = '$agentbase.csv.v1';
+export function decodeAgentbaseCsvCell(value:string):string{if(value==="'")return '';return /^'(['=+\-@\t\r])/.test(value)?value.slice(1):value;}
+function escapeCsvCell(value: unknown, reversible=false): string {
   if (value === null || value === undefined) return '';
+  if(reversible && value==='')return "'";
   const raw =
     typeof value === 'object' ? JSON.stringify(value) : String(value);
   // Neutralize spreadsheet formula injection (CWE-1236)
-  const str = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const str = /^[=+\-@\t\r]/.test(raw) || (reversible && raw.startsWith("'")) ? `'${raw}` : raw;
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -503,6 +536,7 @@ function escapeCsvCell(value: unknown): string {
 export function serializeCsv(
   rows: Record<string, unknown>[],
   columns?: string[],
+  options?:{escapeVersion?:1},
 ): string {
   const cols =
     columns && columns.length > 0
@@ -512,9 +546,10 @@ export function serializeCsv(
         : [];
   if (cols.length === 0) return '';
 
-  const lines: string[] = [cols.map((c) => escapeCsvCell(c)).join(',')];
+  const versioned=options?.escapeVersion===1;
+  const lines: string[] = [[...(versioned?[AGENTBASE_CSV_MARKER]:[]),...cols].map(c=>escapeCsvCell(c)).join(',')];
   for (const row of rows) {
-    lines.push(cols.map((c) => escapeCsvCell(row[c])).join(','));
+    lines.push([...(versioned?['1']:[]),...cols.map(c=>escapeCsvCell(row[c],versioned))].join(','));
   }
   return lines.join('\n');
 }

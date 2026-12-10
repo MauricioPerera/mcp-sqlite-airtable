@@ -1,9 +1,13 @@
 ---
+
 name: agentbase-setup
 description: Despliega, configura, modela bases/tablas estilo Airtable, crea usuarios/tokens RBAC multi-agente y conecta una web headless o clientes MCP contra AgentBase (mcp-sqlite-airtable) en Cloudflare Workers + Durable Objects SQLite (o Node.js 24+).
 canonical_url: https://mauricioperera.github.io/mcp-sqlite-airtable/PROMPT.md
 repository: https://github.com/MauricioPerera/mcp-sqlite-airtable
 ---
+
+> Estado vigente: [arquitectura](docs/ARCHITECTURE.md), [inventario generado](docs/INVENTORY.md) y [correcciones EGM](docs/EGM-REMEDIATION.md). Los recuentos y verificaciones de versiones anteriores no sustituyen el discovery actual. Node dispone de webhooks durables y MCP Apps; Worker expone el subconjunto de adaptadores implementados.
+
 
 # `AgentBase` — Runbook Maestro para Asistentes IA
 
@@ -21,12 +25,12 @@ Eres el **agente ingeniero y operador de infraestructura**. **Ejecuta directamen
 
 - **Protocolo y Runtime:** MCP **`2026-07-28`** sobre **Cloudflare Workers + Durable Objects SQLite (`AirtableMcpAgent`)** y **Node.js `>= 24.0.0` (`node:sqlite` WAL)**.
 - **Aislamiento estricto por workspace:** `/w/<workspaceId>/mcp`, `/w/<workspaceId>/health` y `/w/<workspaceId>/api/v1/*` (`[A-Za-z0-9_-]{1,64}`).
-- **64 herramientas MCP:**
+- **Herramientas MCP (selección; inventario completo enlazado arriba):**
   - `10` SQLite CRUD + esquema + `sqlite_query_readonly` (con guardia SQL anti-CTEs mutantes, detección de subconsultas/JOINs/CTEs calificados, bloqueo de `_mcp_*` / `_cf_*` y delegación de `sqlite_drop_table` hacia tablas físicas Airtable).
-  - `4` eventos/suscripciones push (`events_subscribe`, `events_unsubscribe`, `events_list_subscriptions`, `events_poll`) + `events/stream` (SEP-3415 SSE) + `subscriptions/listen` (`2026-07-28`) + webhooks `HMAC-SHA256` anti-SSRF con cola acotada (`maxPending = 1,000`).
+  - Eventos/suscripciones push y renovación de lease (`events_subscribe`, `events_unsubscribe`, `events_list_subscriptions`, `events_poll`) + `events/stream` (SEP-3415 SSE) + `subscriptions/listen` (`2026-07-28`) + webhooks `HMAC-SHA256` anti-SSRF con outbox SQLite durable en Node HTTP y reintentos persistentes; la cola volátil alternativa usa `maxPending = 1,000` (véase `WEBHOOKS.md`).
   - `37` **Airtable Headless (`at_*`)**: bases, `19` tipos (`link`, `lookup`, `rollup`, `formula`, `single_select`, `multi_select`, etc.), vistas (`grid`, `kanban`, `list`), borrado seguro de tablas (`at_delete_table`) con cascada `_mcp_ui_pages`, exportación/importación transaccional de bases completas esquema+datos (`at_export_base`, `at_import_base`), limpieza de enlaces colgantes en `at_delete_record`, automatizaciones reactivas, comentarios, batch/upsert, JSON/CSV seguro (`CWE-1236`) y `3` plantillas (`crm`, `kanban`, `inventory`).
   - `6` **RBAC multi-agente (`auth_*`)**: `auth_whoami`, `auth_create_user`, `auth_list_users`, `auth_update_user`, `auth_rotate_user_token`, `auth_delete_user`. Tokens `mcp_u_*` guardados únicamente como hash SHA-256 en `_mcp_users` y contraseñas web opcionales con `PBKDF2-SHA256` (`100,000` iteraciones).
-  - `7` **Vistas y Formularios HTMX (`ui_*`)**: `ui_create_form`, `ui_create_page`, `ui_list_pages`, `ui_get_page`, `ui_update_page`, `ui_delete_page`, `ui_render_preview` + recursos `sqlite://ui/pages` y `sqlite://ui/pages/{slug}` (`16` recursos/templates en total).
+  - `7` **Vistas y Formularios HTMX (`ui_*`)**: `ui_create_form`, `ui_create_page`, `ui_list_pages`, `ui_get_page`, `ui_update_page`, `ui_delete_page`, `ui_render_preview` + recursos `sqlite://ui/pages` y `sqlite://ui/pages/{slug}` (véase inventario generado).
 - **API REST Headless + SSE (`/api/v1/*`):** `/openapi.json` (`3.1.0`), `/me`, `/bases/.../tables/.../records`, `/export?format=csv|json`, `/views/:viewId/records`, `/tables/:table/records` y `/events/stream`.
 - **Web HTMX + SSE en vivo (`/app/*` y `/w/<workspaceId>/app/*`):** formularios públicos/autenticados, tablas, tableros Kanban y listas con sesión web `HttpOnly` (`/app/_login`, `/app/_logout`), `allowedUsers`/`allowedRoles`, CSRF vinculado a sesión y SSE reactivo.
 

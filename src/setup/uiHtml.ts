@@ -435,6 +435,7 @@ export function renderSetupHtml(options: RenderSetupHtmlOptions): string {
     const workerNameInput = document.getElementById('workerNameInput');
     const accountRow = document.getElementById('accountRow');
     const accountSelect = document.getElementById('accountSelect');
+    let localOptionsInitialized=false;
     const originsInput = document.getElementById('originsInput');
     let availableAccounts = [];
     const hostsInput = document.getElementById('hostsInput');
@@ -462,7 +463,7 @@ export function renderSetupHtml(options: RenderSetupHtmlOptions): string {
         '# Header HTTP para agentes MCP:\\n' +
         'Authorization: Bearer ' + masked + '\\n\\n' +
         '# Cliente de eventos en vivo conectado al Worker (workspace "crm"):\\n' +
-        'npm run client -- --url https://' + worker + '.<tu-subdominio>.workers.dev/w/crm/mcp --token "' + (hasTok ? '$MCP_API_TOKEN' : '<TU_TOKEN>') + '" --mode stream';
+        'npm run client -- --url https://' + worker + '.<tu-subdominio>.workers.dev/w/crm/mcp --mode stream';
     }
 
     function updateStrength() {
@@ -599,7 +600,8 @@ export function renderSetupHtml(options: RenderSetupHtmlOptions): string {
           localEl.appendChild(emptySpan);
         }
 
-        if (data.local) {
+        if (data.local && !localOptionsInitialized) {
+          localOptionsInitialized=true;
           if (!originsInput.value && data.local.allowedOrigins) originsInput.value = data.local.allowedOrigins;
           if (!hostsInput.value && data.local.allowedHostnames) hostsInput.value = data.local.allowedHostnames;
           if (data.local.allowPrivateWebhooks) privateWebhooksCheck.checked = true;
@@ -677,7 +679,7 @@ export function renderSetupHtml(options: RenderSetupHtmlOptions): string {
 
     document.getElementById('copySnippetBtn').addEventListener('click', async () => {
       const worker = workerNameInput.value.trim() || 'mcp-sqlite-airtable';
-      const cmd = 'npm run client -- --url https://' + worker + '.<tu-subdominio>.workers.dev/w/crm/mcp --token "' + (tokenInput.value || '<TU_MCP_API_TOKEN>') + '" --mode stream';
+      const cmd = 'npm run client -- --url https://' + worker + '.<tu-subdominio>.workers.dev/w/crm/mcp --mode stream';
       await navigator.clipboard.writeText(cmd);
       showBanner(true, 'Comando cliente copiado al portapapeles.');
     });

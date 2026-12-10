@@ -539,10 +539,10 @@ export class OAuthStore {
       if (expectedRootSecretFp && row.secret_fp !== expectedRootSecretFp) {
         return null;
       }
-      return ROOT_ADMIN_PRINCIPAL;
+      return {...ROOT_ADMIN_PRINCIPAL,authorizationId:tokenHash};
     }
     if (!row.user_id) return null;
-    return authStore.getPrincipalById(row.user_id);
+    const principal=authStore.getPrincipalById(row.user_id);return principal?{...principal,authorizationId:tokenHash}:null;
   }
 
   revokeToken(rawToken: string, clientId?: string): void {

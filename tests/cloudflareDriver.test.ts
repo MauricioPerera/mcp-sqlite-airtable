@@ -15,6 +15,7 @@ function createMockDurableObjectStorage(): {
   close: () => void;
 } {
   const db = new DatabaseSync(':memory:');
+  let depth=0;
   const storage: DurableObjectStorageLike = {
     sql: {
       exec<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -41,19 +42,20 @@ function createMockDurableObjectStorage(): {
       },
     },
     transactionSync<T>(closure: () => T): T {
-      db.exec('BEGIN IMMEDIATE');
+      const level=depth++;
+      db.exec(level===0?'BEGIN IMMEDIATE':`SAVEPOINT sp_${level}`);
       try {
         const res = closure();
-        db.exec('COMMIT');
+        db.exec(level===0?'COMMIT':`RELEASE SAVEPOINT sp_${level}`);
         return res;
       } catch (err) {
         try {
-          db.exec('ROLLBACK');
+          db.exec(level===0?'ROLLBACK':`ROLLBACK TO SAVEPOINT sp_${level}; RELEASE SAVEPOINT sp_${level}`);
         } catch {
           // ignore
         }
         throw err;
-      }
+      } finally { depth--; }
     },
   };
 

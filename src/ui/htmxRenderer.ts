@@ -1,3 +1,4 @@
+import {formatDatetimeInput,datetimeMetadataName} from './dateTimeForm.js';
 import { isVirtualField } from '../airtable/fieldEngine.js';
 import type { AirtableEngine } from '../airtable/airtableEngine.js';
 import type { AirtableFieldDefinition, AirtableTable } from '../airtable/types.js';
@@ -32,13 +33,14 @@ export function loadLinkOptionsMap(
   const out = new Map<string, LinkOption[]>();
   for (const field of fields) {
     if (field.type !== 'link' || !field.options.targetTable) continue;
-    if (principal && !canPerform(principal, 'read', { baseId, table: field.options.targetTable })) {
+    const targetBase=field.options.targetBaseId??baseId;
+    if (principal && !canPerform(principal, 'read', { baseId:targetBase, table: field.options.targetTable })) {
       out.set(field.name, []);
       continue;
     }
     try {
-      const targetTable = airtable.getTable(baseId, field.options.targetTable);
-      const res = airtable.readRecords(baseId, field.options.targetTable, { limit: 200 });
+      const targetTable = airtable.getTable(targetBase, field.options.targetTable);
+      const res = airtable.readRecords(targetBase, field.options.targetTable, { limit: 200 });
       const opts: LinkOption[] = res.rows.map((row) => ({
         value: String(row.id ?? ''),
         label: String(
@@ -132,7 +134,7 @@ function renderFieldInput(
   const required = cfg?.required ?? field.required;
   const reqAttr = required ? ' required' : '';
   const placeholderAttr = cfg?.placeholder ? ` placeholder="${escapeAttr(cfg.placeholder)}"` : '';
-  const rawDefault = cfg?.defaultValue ?? field.defaultValue;
+  const rawDefault = cfg&&Object.hasOwn(cfg,'defaultValue')?cfg.defaultValue:field.defaultValue;
   const defaultStr =
     rawDefault !== undefined && rawDefault !== null ? String(rawDefault) : '';
 
@@ -149,6 +151,7 @@ function renderFieldInput(
       const checked = rawDefault === true || rawDefault === 1 || rawDefault === 'true';
       return `
         <label class="checkbox-field" for="${escapeAttr(inputId)}">
+          <input type="hidden" name="${escapeAttr(name)}" value="false" />
           <input id="${escapeAttr(inputId)}" type="checkbox" name="${escapeAttr(name)}" value="true"${checked ? ' checked' : ''} />
           <span>${escapeHtml(label)}${required ? ' *' : ''}</span>
         </label>
@@ -176,7 +179,7 @@ function renderFieldInput(
             `<option value="${escapeAttr(choice)}"${defaults.includes(choice) ? ' selected' : ''}>${escapeHtml(choice)}</option>`,
         )
         .join('');
-      controlHtml = `<select id="${escapeAttr(inputId)}" name="${escapeAttr(name)}" multiple size="${Math.min(5, Math.max(2, choices.length))}"${reqAttr}>${opts}</select>`;
+      controlHtml = `<input type="hidden" name="${escapeAttr(name)}" value="" /><select id="${escapeAttr(inputId)}" name="${escapeAttr(name)}" multiple size="${Math.min(5, Math.max(2, choices.length))}"${reqAttr}>${opts}</select>`;
       break;
     }
     case 'link': {
@@ -190,7 +193,7 @@ function renderFieldInput(
           return `<option value="${escapeAttr(o.value)}"${isSelected ? ' selected' : ''}>${escapeHtml(o.label)}</option>`;
         }),
       ].join('');
-      controlHtml = `<select id="${escapeAttr(inputId)}" name="${escapeAttr(name)}"${multiple ? ' multiple' : ''}${reqAttr}>${renderedOpts}</select>`;
+      controlHtml = `${multiple?`<input type="hidden" name="${escapeAttr(name)}" value="" />`:""}<select id="${escapeAttr(inputId)}" name="${escapeAttr(name)}"${multiple ? ' multiple' : ''}${reqAttr}>${renderedOpts}</select>`;
       break;
     }
     case 'number':
@@ -216,7 +219,7 @@ function renderFieldInput(
       controlHtml = `<input id="${escapeAttr(inputId)}" type="date" name="${escapeAttr(name)}" value="${escapeAttr(defaultStr)}"${reqAttr} />`;
       break;
     case 'datetime':
-      controlHtml = `<input id="${escapeAttr(inputId)}" type="datetime-local" name="${escapeAttr(name)}" value="${escapeAttr(defaultStr)}"${reqAttr} />`;
+      controlHtml = `<input type="hidden" name="${escapeAttr(datetimeMetadataName(name))}" value="${escapeAttr(defaultStr)}" /><input id="${escapeAttr(inputId)}" type="datetime-local" step="0.001" name="${escapeAttr(name)}" value="${escapeAttr(formatDatetimeInput(rawDefault))}"${reqAttr} />`;
       break;
     default:
       controlHtml = `<input id="${escapeAttr(inputId)}" type="text" name="${escapeAttr(name)}" value="${escapeAttr(defaultStr)}"${reqAttr}${placeholderAttr} />`;
@@ -233,6 +236,7 @@ function renderFieldInput(
 }
 
 function wrapDocument(opts: {
+  basePath: string;
   title: string;
   accent: string;
   mode: 'dark' | 'light';
@@ -254,6 +258,7 @@ function wrapDocument(opts: {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"400","swap":true},{"code":"403","swap":true},{"code":"404","swap":true},{"code":"422","swap":true},{"code":"429","swap":true},{"code":"[45]..","swap":false,"error":true}]}' />
   <title>${escapeHtml(opts.title)}</title>
+  <script src="${escapeAttr(opts.basePath)}/assets/live.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/htmx-ext-sse@2.2.2/sse.js" defer></script>
   <style>
@@ -608,6 +613,7 @@ export function renderLoginPage(opts: {
     </main>`;
 
   return wrapDocument({
+    basePath,
     title: 'Iniciar sesión — AgentBase',
     accent: '#f38020',
     mode: 'dark',
@@ -636,6 +642,7 @@ export function renderIndexPage(
     .join('');
 
   return wrapDocument({
+    basePath,
     title: 'AgentBase — Aplicaciones y Vistas',
     accent: '#f38020',
     mode: 'dark',
@@ -740,6 +747,7 @@ export function renderFormPage(opts: {
     </main>`;
 
   return wrapDocument({
+    basePath,
     title: page.title,
     accent: page.theme.accent,
     mode: page.theme.mode,
@@ -982,7 +990,7 @@ export function renderViewFragment(opts: {
       .join('');
 
     return `
-      <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
+      <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:active, sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
         <div class="kanban-board">${colHtml}</div>
         ${renderPager({ pageUrl, total, limit, offset, count: rows.length, searchQuery })}
       </div>`;
@@ -1028,7 +1036,7 @@ export function renderViewFragment(opts: {
       .join('');
 
     return `
-      <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
+      <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:active, sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
         ${rows.length === 0 ? '<div class="card"><p class="subtitle">Sin registros para mostrar.</p></div>' : `<div class="list-grid">${cardsHtml}</div>`}
         ${renderPager({ pageUrl, total, limit, offset, count: rows.length, searchQuery })}
       </div>`;
@@ -1070,7 +1078,7 @@ export function renderViewFragment(opts: {
   const totalCols = displayFields.length + 1 + (showActionsCol ? 1 : 0);
 
   return `
-    <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
+    <div id="ui-region" hx-get="${escapeAttr(`${pageUrl}/fragment?limit=${limit}&offset=${offset}`)}" hx-trigger="sse:active, sse:db_event" hx-swap="outerHTML" hx-include="#ui-search-input">
       <div class="card">
         <div class="table-wrap">
           <table>
@@ -1217,6 +1225,7 @@ export function renderViewPage(opts: {
     </main>`;
 
   return wrapDocument({
+    basePath,
     title: page.title,
     accent: page.theme.accent,
     mode: page.theme.mode,

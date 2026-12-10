@@ -13,3 +13,8 @@ export function runWithPrincipal<T>(
 export function getActivePrincipal(fallback: AuthPrincipal = ROOT_ADMIN_PRINCIPAL): AuthPrincipal {
   return principalStorage.getStore() ?? fallback;
 }
+
+// Credentials stay in the request context; tools may forward them only to a fixed same-origin API route.
+const apiHttpContext=new AsyncLocalStorage<{origin:string;bearer?:string}>();
+export const getApiHttpContext=()=>apiHttpContext.getStore();
+export function runWithApiHttpContext<T>(context:{origin:string;bearer?:string},fn:()=>T):T{return apiHttpContext.run(context,fn);}

@@ -1,3 +1,4 @@
+import { getTrash, protectDeletion } from '../db/trashStore.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { SqlDriver, SqlParam } from '../db/sqlDriver.js';
 import type { UserRole } from '../auth/authTypes.js';
@@ -53,6 +54,7 @@ interface StoredPageConfig {
 export class UiStore {
   constructor(private readonly driver: SqlDriver) {
     this.initSchema();
+    protectDeletion(this, driver, 'deletePage', 'page');
   }
 
   private initSchema(): void {

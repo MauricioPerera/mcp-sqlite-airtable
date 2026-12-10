@@ -1,3 +1,7 @@
+import { RelationsEngine } from './relationsEngine.js';
+import { assertPermission } from '../auth/authTypes.js';
+import { getActivePrincipal } from '../auth/authContext.js';
+import { getTrash, protectDeletion } from '../db/trashStore.js';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   type DbEventRecord,
@@ -14,6 +18,9 @@ import {
   hydrateRecords,
   isVirtualField,
   parseCsv,
+  AGENTBASE_CSV_MARKER,decodeAgentbaseCsvCell,
+  hydratedFieldInput,
+  orderFormulaFields,
   serializeCsv,
   validateAndSerializeFieldValue,
   validateAndSerializeRecord,
@@ -99,10 +106,14 @@ interface RawCommentRow extends Record<string, unknown> {
 }
 
 const RESERVED_SYSTEM_COLUMNS = new Set(['id', 'created_at', 'updated_at']);
+const canonicalCommentRowId=(value:string|number)=>{const text=String(value),number=Number(text);return text.trim()!==''&&Number.isSafeInteger(number)?String(number):text;};
 
 export class AirtableEngine {
+  private replacingBases=new Set<string>();
+  withBaseReplacement<T>(baseId:string,fn:()=>T):T{if(this.replacingBases.has(baseId))return fn();this.replacingBases.add(baseId);try{return fn();}finally{this.replacingBases.delete(baseId);}}
   private readonly driver: SqlDriver;
   public readonly automations: AutomationEngine;
+  public readonly relations: RelationsEngine;
   private readonly unsubscribeStoreEvent: () => void;
   private automationSuppressionDepth = 0;
 
@@ -114,11 +125,15 @@ export class AirtableEngine {
     this.driver = store.getDriver();
     this.initMetadataTables();
     this.ensureDefaultBase();
+    for (const [method, kind] of [['deleteBase','base'],['deleteTable','table'],['deleteField','field'],['deleteRecord','record'],['deleteView','view'],['deleteComment','comment']] as const) {
+      protectDeletion(this, this.driver, method, kind, fn=>this.store.withTransaction(fn));
+    }
 
     this.automations = new AutomationEngine(
       this.driver,
       this.hub,
       {
+        currentEventDepth: () => this.store.currentEventDepth,
         createRecord: (baseId, tableSlug, data) =>
           this.createRecord(baseId, tableSlug, data),
         updateRecord: (baseId, tableSlug, id, data) =>
@@ -131,6 +146,7 @@ export class AirtableEngine {
       onError,
     );
 
+    this.relations = new RelationsEngine(this.store, this);
     this.unsubscribeStoreEvent = this.store.addEventListener((event) => {
       this.handleStoreEvent(event);
     });
@@ -138,6 +154,7 @@ export class AirtableEngine {
 
   dispose(): void {
     this.unsubscribeStoreEvent();
+    this.relations.dispose();
   }
 
   private initMetadataTables(): void {
@@ -314,7 +331,7 @@ export class AirtableEngine {
       id: raw.id,
       baseId: raw.base_id,
       tableSlug: raw.table_slug,
-      rowId: raw.row_id,
+      rowId: canonicalCommentRowId(raw.row_id),
       author: raw.author,
       body: raw.body,
       createdAt: raw.created_at,
@@ -380,12 +397,17 @@ export class AirtableEngine {
   }
 
   deleteBase(id: string): { deleted: boolean; id: string } {
+    this.relations?.guardSchema(id);
     if (id === 'default') {
       throw new Error('No se puede eliminar la base "default".');
     }
     const base = this.getBase(id);
     if (!base) {
       return { deleted: false, id };
+    }
+    for(const field of this.driver.all<RawFieldRow>(`SELECT * FROM _mcp_fields WHERE type='link' AND base_id!=?`,id)){
+      const opts=JSON.parse(field.options_json) as FieldOptions;
+      if(opts.targetBaseId===id)throw new Error('La base tiene enlaces entrantes desde otra base. Retira primero esos enlaces.');
     }
     this.store.withTransaction(() => {
       const tables = this.listTables(id);
@@ -589,72 +611,6 @@ export class AirtableEngine {
     }
   }
 
-  private cleanDanglingLinksToRecord(
-    baseId: string,
-    deletedTableSlug: string,
-    deletedIdStr: string,
-  ): void {
-    const linkRows = this.driver.all<RawFieldRow>(
-      `SELECT * FROM "_mcp_fields" WHERE "base_id" = ? AND "type" = 'link'`,
-      baseId,
-    );
-    for (const rawField of linkRows) {
-      let options: FieldOptions = {};
-      try {
-        options = JSON.parse(rawField.options_json || '{}') as FieldOptions;
-      } catch {
-        continue;
-      }
-      if (options.targetTable !== deletedTableSlug) continue;
-      const sourceTableRow = this.driver.get<RawTableRow>(
-        `SELECT * FROM "_mcp_tables" WHERE "base_id" = ? AND "slug" = ?`,
-        baseId,
-        rawField.table_slug,
-      );
-      if (!sourceTableRow) continue;
-      const fieldCol = validateIdentifier(rawField.name);
-      const physical = sourceTableRow.physical_table;
-
-      if (!options.multiple) {
-        this.driver.run(
-          `UPDATE "${physical}" SET "${fieldCol}" = NULL WHERE CAST("${fieldCol}" AS TEXT) = ?`,
-          deletedIdStr,
-        );
-        continue;
-      }
-
-      const referencingRows = this.driver.all<{ id: string | number; val: unknown }>(
-        `SELECT "id", "${fieldCol}" AS "val" FROM "${physical}" WHERE "${fieldCol}" IS NOT NULL`,
-      );
-      for (const r of referencingRows) {
-        if (typeof r.val === 'string') {
-          let parsed: unknown = null;
-          try {
-            parsed = JSON.parse(r.val);
-          } catch {
-            if (r.val === deletedIdStr) {
-              this.driver.run(
-                `UPDATE "${physical}" SET "${fieldCol}" = '[]' WHERE "id" = ?`,
-                r.id,
-              );
-            }
-            continue;
-          }
-          if (Array.isArray(parsed)) {
-            const filtered = parsed.filter((item) => String(item) !== deletedIdStr);
-            if (filtered.length !== parsed.length) {
-              this.driver.run(
-                `UPDATE "${physical}" SET "${fieldCol}" = ? WHERE "id" = ?`,
-                JSON.stringify(filtered.map((item) => String(item))),
-                r.id,
-              );
-            }
-          }
-        }
-      }
-    }
-  }
-
   findTableByPhysicalName(
     physicalTable: string,
   ): { baseId: string; tableSlug: string; table: AirtableTable } | null {
@@ -674,6 +630,7 @@ export class AirtableEngine {
     baseId: string,
     tableSlug: string,
   ): { deleted: boolean; baseId: string; tableSlug: string } {
+    this.relations?.guardSchema(baseId,tableSlug);
     const safeBase = validateIdentifier(baseId);
     const safeSlug = validateIdentifier(tableSlug);
     const row = this.driver.get<RawTableRow>(
@@ -686,7 +643,7 @@ export class AirtableEngine {
     }
 
     const inboundLinks = this.driver.all<RawFieldRow>(
-      `SELECT * FROM "_mcp_fields" WHERE "base_id" = ? AND "table_slug" != ? AND "type" = 'link'`,
+      `SELECT * FROM "_mcp_fields" WHERE ("base_id" != ? OR "table_slug" != ?) AND "type" = 'link'`,
       safeBase,
       safeSlug,
     );
@@ -697,7 +654,7 @@ export class AirtableEngine {
       } catch {
         continue;
       }
-      if (opts.targetTable === safeSlug) {
+      if (opts.targetTable === safeSlug && (opts.targetBaseId ?? f.base_id) === safeBase) {
         throw new Error(
           `No se puede eliminar la tabla "${safeSlug}" porque el campo "${f.table_slug}.${f.name}" enlaza hacia ella.`,
         );
@@ -802,7 +759,7 @@ export class AirtableEngine {
       if (!opts.targetTable) {
         throw new Error(`El campo link "${safeName}" requiere options.targetTable.`);
       }
-      this.getRawTable(baseId, opts.targetTable);
+      this.getRawTable(opts.targetBaseId ?? baseId, opts.targetTable);
     }
 
     if (field.type === 'lookup' || field.type === 'rollup') {
@@ -814,6 +771,13 @@ export class AirtableEngine {
         throw new Error(
           `El campo "${opts.linkField}" referido en "${safeName}" debe ser un campo de tipo "link".`,
         );
+      }
+      if(opts.targetField){
+        const targetBase=linkDef.options.targetBaseId ?? baseId;
+        const targetFields=this.listTableFields(targetBase,linkDef.options.targetTable!);
+        const targetField=targetFields.find(f=>f.name===opts.targetField);
+        if(!targetField&&!['id','created_at','updated_at'].includes(opts.targetField))throw new Error('El campo calculado referencia un campo destino inexistente.');
+        if(targetBase!==baseId&&targetField&&isVirtualField(targetField.type))throw new Error('El destino de un lookup/rollup entre bases debe ser un campo físico. Calcula las fórmulas en la tabla consumidora.');
       }
       if (field.type === 'lookup' && !opts.targetField) {
         throw new Error(`El campo lookup "${safeName}" requiere options.targetField.`);
@@ -926,6 +890,7 @@ export class AirtableEngine {
       });
     }
 
+    orderFormulaFields([...plannedFields,{name:'id',type:'number',options:{}} as AirtableFieldDefinition,{name:'created_at',type:'datetime',options:{}} as AirtableFieldDefinition,{name:'updated_at',type:'datetime',options:{}} as AirtableFieldDefinition]);
     const columns = [
       { name: 'id', type: 'INTEGER' as const, primaryKey: true, autoIncrement: true },
       { name: 'created_at', type: 'TEXT' as const, notNull: true },
@@ -1047,10 +1012,35 @@ export class AirtableEngine {
         now,
         rawTable.id,
       );
+      orderFormulaFields(this.listTableFields(baseId,tableSlug));
     });
 
     this.hub.notifyResourcesListChanged();
     return this.getTable(baseId, tableSlug);
+  }
+
+  /** Snapshot-only declaration pass: virtual fields have no physical columns.
+   * Register the whole set, then validate complete schemas atomically (including self/cross-table targets).
+   */
+  addVirtualFieldDefinitions(baseId:string,declarations:Array<{tableSlug:string;field:AirtableFieldInput}>):void {
+    if(!declarations.length)return;
+    this.store.withTransaction(()=>{
+      const tables=new Set<string>(),now=new Date().toISOString();
+      for(const {tableSlug,field} of declarations){
+        if(!isVirtualField(field.type))throw new Error('La declaración diferida solo admite campos calculados.');
+        this.getRawTable(baseId,tableSlug);validateIdentifier(field.name);
+        if(RESERVED_SYSTEM_COLUMNS.has(field.name))throw new Error('Nombre de campo reservado por el sistema.');
+        const fields=this.listTableFields(baseId,tableSlug);
+        if(fields.some(existing=>existing.name===field.name))throw new Error(`El campo "${field.name}" ya existe.`);
+        const position=fields.length?Math.max(...fields.map(existing=>existing.position))+1:0;
+        this.driver.run(`INSERT INTO _mcp_fields (id,base_id,table_slug,name,type,required,is_unique,default_value_json,description,options_json,position,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          `fld_${randomUUID()}`,baseId,tableSlug,field.name,field.type,field.required?1:0,field.unique?1:0,field.defaultValue===undefined?null:JSON.stringify(field.defaultValue),field.description??null,JSON.stringify(field.options??{}),position,now,now);
+        tables.add(tableSlug);
+      }
+      for(const {tableSlug,field} of declarations){const fields=this.listTableFields(baseId,tableSlug);this.validateFieldDefinition(baseId,fields.filter(existing=>existing.name!==field.name),field);}
+      for(const tableSlug of tables){orderFormulaFields(this.listTableFields(baseId,tableSlug));this.driver.run('UPDATE _mcp_tables SET updated_at=? WHERE base_id=? AND slug=?',now,baseId,tableSlug);}
+    });
+    this.hub.notifyResourcesListChanged();
   }
 
   updateField(
@@ -1066,6 +1056,14 @@ export class AirtableEngine {
       options?: FieldOptions;
     },
   ): AirtableTable {
+    this.relations?.guardSchema(baseId,tableSlug,fieldName);
+    for(const row of this.driver.all<RawFieldRow>(`SELECT * FROM _mcp_fields WHERE type IN ('lookup','rollup') AND base_id!=?`,baseId)){
+      const options=JSON.parse(row.options_json) as FieldOptions;
+      if(options.targetField!==fieldName||!options.linkField)continue;
+      const link=this.listTableFields(row.base_id,row.table_slug).find(f=>f.name===options.linkField);
+      if(link?.options.targetTable===tableSlug&&(link.options.targetBaseId??row.base_id)===baseId)throw new Error('El campo tiene dependencias calculadas en otra base; retira primero esas dependencias.');
+    }
+
     const rawTable = this.getRawTable(baseId, tableSlug);
     const fields = this.listTableFields(baseId, tableSlug);
     const target = fields.find((f) => f.name === fieldName);
@@ -1073,12 +1071,13 @@ export class AirtableEngine {
       throw new Error(`El campo "${fieldName}" no existe en "${tableSlug}".`);
     }
 
-    const mergedOptions: FieldOptions = updates.options
+    let mergedOptions: FieldOptions = updates.options
       ? { ...target.options, ...updates.options }
       : target.options;
 
     const nextName = updates.newName ? validateIdentifier(updates.newName) : target.name;
     if (nextName !== target.name) {
+        this.guardPersistedFieldReferences(baseId,tableSlug,target.name);
       if (RESERVED_SYSTEM_COLUMNS.has(nextName)) {
         throw new Error(`El nombre "${nextName}" está reservado por el sistema.`);
       }
@@ -1102,6 +1101,13 @@ export class AirtableEngine {
       },
     );
 
+    if(target.type==='link'&&((mergedOptions.targetBaseId??baseId)!==(target.options.targetBaseId??baseId)||mergedOptions.targetTable!==target.options.targetTable||Boolean(mergedOptions.multiple)!==Boolean(target.options.multiple))){
+      if(this.driver.get(`SELECT 1 FROM "${rawTable.physical_table}" WHERE "${target.name}" IS NOT NULL AND "${target.name}"!='' AND "${target.name}"!='[]' LIMIT 1`))throw new Error('No se puede cambiar el destino o multiplicidad de un enlace poblado. Migra o limpia los valores de forma explícita antes de cambiar el esquema.');
+      const prospective=fields.map(field=>field.name===target.name?{...field,name:nextName,options:mergedOptions}:(field.type==='lookup'||field.type==='rollup')&&field.options.linkField===target.name?{...field,options:{...field.options,linkField:nextName}}:field);
+      for(const field of prospective)if((field.type==='lookup'||field.type==='rollup')&&field.options.linkField===nextName)this.validateFieldDefinition(baseId,prospective,field);
+    }
+
+    const renamedDependents=nextName!==target.name?this.findCrossTableDependentFields(baseId,tableSlug,target.name):[];
     const now = new Date().toISOString();
     this.store.withTransaction(() => {
       if (nextName !== target.name) {
@@ -1182,11 +1188,10 @@ export class AirtableEngine {
           }
         }
         // Cascade rename to cross-table lookup/rollup fields targeting this table+field
-        for (const dep of this.findCrossTableDependentFields(baseId, tableSlug, target.name)) {
-          const nextOtherOpts: FieldOptions = {
-            ...dep.field.options,
-            targetField: nextName,
-          };
+        for (const dep of renamedDependents) {
+          const nextOtherOpts: FieldOptions = dep.field.id===target.id?{...mergedOptions}:JSON.parse(this.driver.get<{options_json:string}>('SELECT options_json FROM _mcp_fields WHERE id=?',dep.field.id)!.options_json);
+          if(nextOtherOpts.targetField===target.name)nextOtherOpts.targetField=nextName;
+          if(dep.field.id===target.id)mergedOptions=nextOtherOpts;
           this.driver.run(
             `UPDATE "_mcp_fields" SET "options_json" = ?, "updated_at" = ? WHERE "id" = ?`,
             JSON.stringify(nextOtherOpts),
@@ -1222,10 +1227,45 @@ export class AirtableEngine {
         now,
         target.id,
       );
+      const finalFields=this.listTableFields(baseId,tableSlug);
+      for(const field of finalFields)if(field.type==='lookup'||field.type==='rollup')this.validateFieldDefinition(baseId,finalFields.filter(other=>other.name!==field.name),field);
+      orderFormulaFields(finalFields);
     });
 
     this.hub.notifyResourcesListChanged();
     return this.getTable(baseId, tableSlug);
+  }
+
+  /** Snapshot replacement cannot invalidate configurations that are not part of that snapshot. */
+  assertBaseReplacementConsumers(baseId:string):void {
+    const tables=this.listTables(baseId),physical=new Set(tables.map(table=>this.getRawTable(baseId,table.slug).physical_table));
+    const exists=(name:string)=>!!this.driver.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",name);
+    const blocked=(kind:string,id:unknown):never=>{throw new Error(`La configuración ${kind}/${String(id)} conserva referencias a la base. Retírala explícitamente antes de reemplazarla.`);};
+    for(const name of ['_mcp_saved_views','_mcp_record_ui','_mcp_list_ui','_mcp_form_ui','_mcp_webhooks','_mcp_subscriptions'])if(exists(name))for(const row of this.driver.all<Record<string,unknown>>(`SELECT * FROM "${name}"`))if(physical.has(String(row.table_name)))blocked(name,row.id??row.table_name);
+    if(tables.length&&exists('_mcp_subscriptions'))for(const row of this.driver.all<{id:string;filters_json:string;changed_fields_json:string|null}>("SELECT id,filters_json,changed_fields_json FROM _mcp_subscriptions WHERE table_name='*'"))if((JSON.parse(row.filters_json)??[]).length||(JSON.parse(row.changed_fields_json??'[]')??[]).length)blocked('suscripción wildcard filtrada',row.id);
+    if(exists('_mcp_api_publications'))for(const row of this.driver.all<{id:string;config_json:string}>('SELECT id,config_json FROM _mcp_api_publications')){
+      const config=JSON.parse(row.config_json);
+      if(config.resources.some((resource:Record<string,unknown>)=>resource.kind==='airtable'&&(resource.baseId??'default')===baseId||resource.kind==='sqlite'&&physical.has(String(resource.table))))blocked('API',row.id);
+    }
+    if(exists('_mcp_entry_forms'))for(const row of this.driver.all<{id:string;payload:string}>('SELECT id,payload FROM _mcp_entry_forms WHERE result_json IS NULL')){const session=JSON.parse(row.payload);if(session.expires>Date.now()&&physical.has(session.table))blocked('formulario abierto',row.id);}
+    for(const row of this.driver.all<{id:string;base_id:string;trigger_json:string;actions_json:string}>('SELECT id,base_id,trigger_json,actions_json FROM _mcp_automations WHERE base_id!=?',baseId)){
+      const actions=JSON.parse(row.actions_json);if(actions.some((action:Record<string,unknown>)=>(action.baseId??row.base_id)===baseId&&(tables.some(table=>table.slug===action.table)||(action.type==='add_comment'&&action.table==null))))blocked('automatización externa',row.id);
+    }
+  }
+
+  private guardPersistedFieldReferences(baseId:string,tableSlug:string,field:string){
+    const physical=this.getRawTable(baseId,tableSlug).physical_table;
+    const exists=(table:string)=>!!this.driver.get('SELECT 1 FROM sqlite_master WHERE type=\'table\' AND name=?',table);
+    const refers=(value:unknown):boolean=>typeof value==='string'?value===field||value.includes(`{${field}}`)||[...value.matchAll(/\{\{([^}]+)\}\}/g)].some(match=>match[1].trim().split('.').some(segment=>segment===field)):Array.isArray(value)?value.some(refers):!!value&&typeof value==='object'&&Object.entries(value).some(([key,v])=>key===field||refers(v));
+    const consumers:Array<[string,string,string]>= [['_mcp_saved_views','table_name','definition_json'],['_mcp_record_ui','table_name','config_json'],['_mcp_list_ui','table_name','config_json'],['_mcp_form_ui','table_name','config_json'],['_mcp_webhooks','table_name','config_json']];
+    for(const [table,column,payload] of consumers)if(exists(table))for(const row of this.driver.all<Record<string,unknown>>(`SELECT * FROM "${table}" WHERE "${column}"=?`,physical))if(refers(JSON.parse(String(row[payload]))))throw new Error(`El campo está referenciado por ${table}/${row.id??physical}. Actualiza o retira esa configuración antes de cambiarlo.`);
+    if(exists('_mcp_api_publications'))for(const row of this.driver.all<{id:string;config_json:string}>('SELECT id,config_json FROM _mcp_api_publications')){const publication=JSON.parse(row.config_json);if(publication.resources.some((resource:Record<string,unknown>)=>resource.kind==='airtable'&&(resource.baseId??'default')===baseId&&resource.table===tableSlug&&refers(resource)))throw new Error(`El campo está referenciado por la API ${row.id}.`);}
+    if(exists('_mcp_entry_forms'))for(const row of this.driver.all<{id:string;payload:string;result_json:string|null}>('SELECT * FROM _mcp_entry_forms WHERE result_json IS NULL')){const session=JSON.parse(row.payload);if(session.table===physical&&session.expires>Date.now()&&refers(session.fields))throw new Error(`El campo está en el formulario abierto ${row.id}. Completa o deja expirar el formulario antes de cambiarlo.`);}
+    if(exists('_mcp_subscriptions'))for(const row of this.driver.all<{id:string;filters_json:string;changed_fields_json:string|null}>('SELECT * FROM _mcp_subscriptions WHERE table_name=? OR table_name=\'*\'',physical))if(refers(JSON.parse(row.filters_json))||refers(JSON.parse(row.changed_fields_json??'[]')))throw new Error(`El campo está referenciado por la suscripción ${row.id}.`);
+    for(const row of this.driver.all<{id:string;trigger_json:string;actions_json:string;base_id:string}>('SELECT * FROM _mcp_automations')){
+      const trigger=JSON.parse(row.trigger_json),actions=JSON.parse(row.actions_json);
+      if((row.base_id===baseId&&(trigger.table===tableSlug||trigger.table==='*')&&(refers(trigger)||refers(actions)))||actions.some((a:Record<string,unknown>)=>(a.baseId??row.base_id)===baseId&&a.table===tableSlug&&refers(a)))throw new Error(`El campo está referenciado por la automatización ${row.id}.`);
+    }
   }
 
   private findCrossTableDependentFields(
@@ -1233,17 +1273,13 @@ export class AirtableEngine {
     targetTableSlug: string,
     targetFieldName: string,
   ): Array<{ tableSlug: string; field: AirtableFieldDefinition }> {
-    const tables = this.driver.all<RawTableRow>(
-      `SELECT * FROM "_mcp_tables" WHERE "base_id" = ?`,
-      baseId,
-    );
+    const tables = this.driver.all<RawTableRow>('SELECT * FROM _mcp_tables');
     const result: Array<{ tableSlug: string; field: AirtableFieldDefinition }> = [];
     for (const otherTable of tables) {
-      if (otherTable.slug === targetTableSlug) continue;
-      const otherFields = this.listTableFields(baseId, otherTable.slug);
+      const otherFields = this.listTableFields(otherTable.base_id, otherTable.slug);
       const linkNamesToTarget = new Set(
         otherFields
-          .filter((f) => f.type === 'link' && f.options.targetTable === targetTableSlug)
+          .filter((f) => f.type === 'link' && f.options.targetTable === targetTableSlug && (f.options.targetBaseId??otherTable.base_id)===baseId)
           .map((f) => f.name),
       );
       if (linkNamesToTarget.size === 0) continue;
@@ -1262,6 +1298,15 @@ export class AirtableEngine {
   }
 
   deleteField(baseId: string, tableSlug: string, fieldName: string): AirtableTable {
+    this.guardPersistedFieldReferences(baseId,tableSlug,fieldName);
+    this.relations?.guardSchema(baseId,tableSlug,fieldName);
+    for(const row of this.driver.all<RawFieldRow>(`SELECT * FROM _mcp_fields WHERE type IN ('lookup','rollup') AND base_id!=?`,baseId)){
+      const options=JSON.parse(row.options_json) as FieldOptions;
+      if(options.targetField!==fieldName||!options.linkField)continue;
+      const link=this.listTableFields(row.base_id,row.table_slug).find(f=>f.name===options.linkField);
+      if(link?.options.targetTable===tableSlug&&(link.options.targetBaseId??row.base_id)===baseId)throw new Error('El campo tiene dependencias calculadas en otra base; retira primero esas dependencias.');
+    }
+
     const rawTable = this.getRawTable(baseId, tableSlug);
     const fields = this.listTableFields(baseId, tableSlug);
     const target = fields.find((f) => f.name === fieldName);
@@ -1269,12 +1314,15 @@ export class AirtableEngine {
       throw new Error(`El campo "${fieldName}" no existe en "${tableSlug}".`);
     }
 
-    if (rawTable.primary_field === target.name) {
+    if (rawTable.primary_field === target.name && !this.replacingBases.has(baseId)) {
       throw new Error(
         `No se puede eliminar el campo primario "${target.name}" de "${tableSlug}".`,
       );
     }
 
+    // Whole-base replacement removes these internal definitions together in its outer transaction.
+    // External-base and relationship guards above remain active.
+    if(!this.replacingBases.has(baseId)) {
     // Prevent leaving orphaned lookup/rollup/formula fields pointing to this field
     for (const f of fields) {
       if (f.name === target.name) continue;
@@ -1298,6 +1346,8 @@ export class AirtableEngine {
       throw new Error(
         `No se puede eliminar "${target.name}" porque "${crossDeps[0].tableSlug}.${crossDeps[0].field.name}" lo referencia.`,
       );
+    }
+
     }
 
     const now = new Date().toISOString();
@@ -1345,53 +1395,71 @@ export class AirtableEngine {
   // =========================================================================
 
   private makeLinkExistsChecker(baseId: string) {
-    return (targetSlug: string, id: string): boolean => {
-      const targetTable = this.getRawTable(baseId, targetSlug);
+    return (targetSlug: string, id: string, targetBaseId?: string): boolean => {
+      const resolvedBase=targetBaseId ?? baseId;
+      assertPermission(getActivePrincipal(),'read',{baseId:resolvedBase,table:targetSlug});
+      const targetTable = this.getRawTable(resolvedBase, targetSlug);
       return this.store.getRecord(targetTable.physical_table, id, 'id') !== null;
     };
   }
 
-  private makeLinkedRowFetcher(baseId: string) {
-    return (targetSlug: string, ids: string[]): Map<string, Record<string, unknown>> => {
+  private makeLinkedRowFetcher(baseId: string,authorize=true,path=new Set<string>()) {
+    return (targetSlug: string, ids: string[], targetBaseId?: string,requiredFields?:string[]): Map<string, Record<string, unknown>> => {
       const out = new Map<string, Record<string, unknown>>();
       if (ids.length === 0) return out;
-      const targetRaw = this.getRawTable(baseId, targetSlug);
-      const targetFields = this.listTableFields(baseId, targetSlug);
+      const resolvedBase=targetBaseId ?? baseId;
+      const targetRaw = this.getRawTable(resolvedBase, targetSlug);
+      const targetFields = this.listTableFields(resolvedBase, targetSlug);
       const placeholders = ids.map(() => '?').join(', ');
       const rawRows = this.driver.all(
-        `SELECT * FROM "${targetRaw.physical_table}" WHERE CAST("id" AS TEXT) IN (${placeholders})`,
+        `SELECT * FROM "${targetRaw.physical_table}" WHERE "id" IN (${placeholders})`,
         ...ids,
       );
       const plain = rawRows.map((r) => toPlainRow(r)!);
-      // Hydrate physical fields of linked rows without recursive link expansion
-      const hydrated = hydrateRecords(plain, targetFields, { expandLinks: false });
+      if(authorize&&resolvedBase!==baseId)assertPermission(getActivePrincipal(),'read',{baseId:resolvedBase,table:targetSlug});
+      const wanted=new Set(requiredFields??targetFields.map(field=>field.name));
+      const include=(name:string)=>{
+        const field=targetFields.find(field=>field.name===name);if(!field)return;
+        if(field.type==='formula')for(const dependency of extractFormulaFieldRefs(field.options.expression??''))if(!wanted.has(dependency)){wanted.add(dependency);include(dependency);}
+        if(field.type==='lookup'||field.type==='rollup')if(field.options.linkField)wanted.add(field.options.linkField);
+      };
+      for(const name of [...wanted])include(name);
+      const selected=targetFields.filter(field=>!isVirtualField(field.type)||wanted.has(field.name));
+      const key=JSON.stringify([resolvedBase,targetSlug,[...wanted].sort(),[...ids].sort()]);
+      if(path.has(key)||path.size>=32)throw new Error('Dependencia calculada cíclica o demasiado profunda; no se devolvieron valores parciales.');
+      const nextPath=new Set(path);nextPath.add(key);
+      const hydrated = hydrateRecords(plain, selected, { expandLinks: false,fetchLinkedRows:this.makeLinkedRowFetcher(resolvedBase,authorize,nextPath) });
       for (const row of hydrated) {
         out.set(String(row.id), row);
+        for(const requested of ids)if(Number(requested)===Number(row.id))out.set(requested,row);
       }
       return out;
     };
   }
 
-  getLinkTargetTables(baseId: string, tableSlug: string): string[] {
-    const fields = this.listTableFields(baseId, tableSlug);
-    const targets = new Set<string>();
-    for (const f of fields) {
-      if (f.type === 'link' && f.options.targetTable) {
-        targets.add(f.options.targetTable);
-      }
+  getLinkTargets(baseId: string,tableSlug: string,expandLinks=true): Array<{baseId:string;table:string}> {
+    const fields=this.listTableFields(baseId,tableSlug);
+    const used=new Set(fields.filter(f=>f.type==='lookup'||f.type==='rollup').map(f=>f.options.linkField));
+    const targets=new Map<string,{baseId:string;table:string}>();
+    for(const f of fields)if(f.type==='link'&&f.options.targetTable&&(expandLinks||(used.has(f.name)&&(f.options.targetBaseId??baseId)!==baseId))){
+      const target={baseId:f.options.targetBaseId??baseId,table:f.options.targetTable};targets.set(JSON.stringify(target),target);
     }
-    return [...targets];
+    return [...targets.values()];
   }
+
+  getLinkTargetTables(baseId:string,tableSlug:string):string[]{return this.getLinkTargets(baseId,tableSlug).map(t=>t.table);}
 
   private hydrateTableRows(
     baseId: string,
     tableSlug: string,
     rows: Record<string, unknown>[],
     expandLinks = false,
+    authorize = true,
   ): Record<string, unknown>[] {
+    if(authorize)for(const target of this.getLinkTargets(baseId,tableSlug,expandLinks))assertPermission(getActivePrincipal(),'read',target);
     const fields = this.listTableFields(baseId, tableSlug);
     return hydrateRecords(rows, fields, {
-      fetchLinkedRows: this.makeLinkedRowFetcher(baseId),
+      fetchLinkedRows: this.makeLinkedRowFetcher(baseId,authorize),
       expandLinks,
     });
   }
@@ -1402,6 +1470,7 @@ export class AirtableEngine {
     data: Record<string, unknown>,
     options?: { expandLinks?: boolean },
   ): { row: Record<string, unknown>; event: DbEventRecord } {
+    for(const target of this.getLinkTargets(baseId,tableSlug,Boolean(options?.expandLinks)))assertPermission(getActivePrincipal(),'read',target);
     const rawTable = this.getRawTable(baseId, tableSlug);
     const fields = this.listTableFields(baseId, tableSlug);
     const serialized = validateAndSerializeRecord(fields, data, {
@@ -1409,6 +1478,7 @@ export class AirtableEngine {
       lookupTargetExists: this.makeLinkExistsChecker(baseId),
     });
     const now = new Date().toISOString();
+    return this.store.withTransaction(()=>{
     const res = this.store.createRecord(rawTable.physical_table, {
       ...serialized,
       created_at: now,
@@ -1417,10 +1487,11 @@ export class AirtableEngine {
     const [hydrated] = this.hydrateTableRows(
       baseId,
       tableSlug,
-      [res.row],
+      [this.store.getRecord(rawTable.physical_table,String(res.row.id),'id') ?? res.row],
       options?.expandLinks,
     );
     return { row: hydrated, event: res.event };
+    });
   }
 
   readRecords(
@@ -1559,12 +1630,14 @@ export class AirtableEngine {
     data: Record<string, unknown>,
     options?: { expandLinks?: boolean },
   ): { row: Record<string, unknown>; event: DbEventRecord } {
+    for(const target of this.getLinkTargets(baseId,tableSlug,Boolean(options?.expandLinks)))assertPermission(getActivePrincipal(),'read',target);
     const rawTable = this.getRawTable(baseId, tableSlug);
     const fields = this.listTableFields(baseId, tableSlug);
     const serialized = validateAndSerializeRecord(fields, data, {
       mode: 'update',
       lookupTargetExists: this.makeLinkExistsChecker(baseId),
     });
+    return this.store.withTransaction(()=>{
     const res = this.store.updateRecords(rawTable.physical_table, {
       id,
       idColumn: 'id',
@@ -1579,10 +1652,11 @@ export class AirtableEngine {
     const [hydrated] = this.hydrateTableRows(
       baseId,
       tableSlug,
-      res.rows,
+      [this.store.getRecord(rawTable.physical_table,id,'id') ?? res.rows[0]],
       options?.expandLinks,
     );
     return { row: hydrated, event: res.events[0] };
+    });
   }
 
   deleteRecord(
@@ -1597,14 +1671,8 @@ export class AirtableEngine {
         idColumn: 'id',
       });
       if (res.deletedCount > 0) {
-        const deletedIdStr = String(id);
-        this.driver.run(
-          `DELETE FROM "_mcp_comments" WHERE "base_id" = ? AND "table_slug" = ? AND "row_id" = ?`,
-          baseId,
-          tableSlug,
-          deletedIdStr,
-        );
-        this.cleanDanglingLinksToRecord(baseId, tableSlug, deletedIdStr);
+        const deletedIdStr = String(res.deletedRows[0].id);
+        for(const comment of this.listComments(baseId,tableSlug,deletedIdStr))this.driver.run('DELETE FROM _mcp_comments WHERE id=?',comment.id);
       }
       const hydrated =
         res.deletedRows.length > 0
@@ -1768,7 +1836,7 @@ export class AirtableEngine {
       const cols = ['id', ...table.fields.map((f) => f.name), 'created_at', 'updated_at'];
       return {
         format: 'csv',
-        content: serializeCsv(allRows, cols),
+        content: serializeCsv(allRows.map(row=>Object.fromEntries(Object.entries(row).map(([key,value])=>[key,table.fields.find(f=>f.name===key)?.type==='json'&&value!==null?JSON.stringify(value):value]))), cols,{escapeVersion:1}),
         rowCount: allRows.length,
         truncated,
       };
@@ -1795,10 +1863,13 @@ export class AirtableEngine {
 
     let rawItems: Record<string, unknown>[];
     if (format === 'csv') {
-      rawItems = parseCsv(content).map((csvRow, rowIdx) => {
+      const csvRows=parseCsv(content),versioned=csvRows.some(row=>AGENTBASE_CSV_MARKER in row);
+      if(versioned&&csvRows.some(row=>row[AGENTBASE_CSV_MARKER]!=='1'))throw new Error('Versión CSV AgentBase inválida.');
+      rawItems = csvRows.map((csvRow, rowIdx) => {
         const coerced: Record<string, unknown> = {};
-        for (const [key, strVal] of Object.entries(csvRow)) {
-          if (RESERVED_SYSTEM_COLUMNS.has(key)) continue;
+        for (const [key, encoded] of Object.entries(csvRow)) {
+          if (key===AGENTBASE_CSV_MARKER || RESERVED_SYSTEM_COLUMNS.has(key)) continue;
+          const strVal=versioned?decodeAgentbaseCsvCell(encoded):encoded;
           const field = fieldMap.get(key);
           if (!field) {
             if (options?.ignoreUnknownFields) continue;
@@ -1807,12 +1878,12 @@ export class AirtableEngine {
             );
           }
           if (isVirtualField(field.type)) continue;
-          if (strVal === '') {
+          if (strVal === '' && !(versioned&&encoded==="'")) {
             coerced[key] = null;
             continue;
           }
           if (field.type === 'number' || field.type === 'currency' || field.type === 'percent' || field.type === 'rating') {
-            coerced[key] = Number(strVal);
+            coerced[key] = Number(strVal.replace(/^'(?=[=+\-@\t\r])/,''));
           } else if (field.type === 'checkbox') {
             const norm = strVal.trim().toLowerCase();
             if (norm === 'true' || norm === '1') {
@@ -1826,7 +1897,7 @@ export class AirtableEngine {
             }
           } else if (field.type === 'multi_select' || field.type === 'json' || (field.type === 'link' && field.options.multiple)) {
             try {
-              coerced[key] = JSON.parse(strVal);
+              coerced[key] = hydratedFieldInput(field.type,JSON.parse(strVal));
             } catch {
               coerced[key] = strVal;
             }
@@ -1841,7 +1912,17 @@ export class AirtableEngine {
       if (!Array.isArray(parsed)) {
         throw new Error('El contenido JSON a importar debe ser un arreglo de objetos.');
       }
-      rawItems = parsed as Record<string, unknown>[];
+      rawItems = parsed.map((item,rowIdx)=>{
+        if(!item || typeof item!=='object' || Array.isArray(item))throw new Error(`La fila JSON ${rowIdx+1} debe ser un objeto.`);
+        const out:Record<string,unknown>={};
+        for(const [key,value] of Object.entries(item)){
+          if(RESERVED_SYSTEM_COLUMNS.has(key))continue;
+          const field=fieldMap.get(key);
+          if(!field){if(options?.ignoreUnknownFields)continue;throw new Error(`Campo JSON desconocido: ${key}`);}
+          if(!isVirtualField(field.type))out[key]=hydratedFieldInput(field.type,value);
+        }
+        return out;
+      });
     }
 
     if (rawItems.length > MAX_IMPORT_ROWS) {
@@ -1887,6 +1968,7 @@ export class AirtableEngine {
     if (!existing) {
       throw new Error(`No existe el registro "${rowId}" en "${tableSlug}".`);
     }
+    const canonicalRowId=String(existing.id);
     const id = `cmt_${randomUUID()}`;
     const createdAt = new Date().toISOString();
     this.driver.run(
@@ -1896,21 +1978,21 @@ export class AirtableEngine {
       id,
       baseId,
       tableSlug,
-      String(rowId),
+      canonicalRowId,
       author,
       body,
       createdAt,
     );
 
     this.hub.notifyResourceUpdated(
-      `sqlite://bases/${baseId}/tables/${tableSlug}/rows/${encodeURIComponent(String(rowId))}/comments`,
+      `sqlite://bases/${baseId}/tables/${tableSlug}/rows/${encodeURIComponent(canonicalRowId)}/comments`,
     );
 
     return {
       id,
       baseId,
       tableSlug,
-      rowId: String(rowId),
+      rowId: canonicalRowId,
       author,
       body,
       createdAt,
@@ -1922,15 +2004,17 @@ export class AirtableEngine {
     tableSlug: string,
     rowId: string | number,
   ): AirtableComment[] {
+    const canonical=canonicalCommentRowId(rowId);
     const rows = this.driver.all<RawCommentRow>(
       `SELECT * FROM "_mcp_comments"
-       WHERE "base_id" = ? AND "table_slug" = ? AND "row_id" = ?
+       WHERE "base_id" = ? AND "table_slug" = ? AND ("row_id" = ? OR CAST("row_id" AS NUMERIC) = ?)
        ORDER BY "created_at" ASC`,
       baseId,
       tableSlug,
-      String(rowId),
+      canonical,
+      canonical,
     );
-    return rows.map((r) => this.parseCommentRow(r));
+    return rows.filter(row=>canonicalCommentRowId(row.row_id)===canonical).map((r) => this.parseCommentRow(r));
   }
 
   getComment(id: string): AirtableComment | null {
@@ -1948,8 +2032,8 @@ export class AirtableEngine {
     );
     if (!existing) return false;
     this.driver.run(`DELETE FROM "_mcp_comments" WHERE "id" = ?`, id);
-    this.hub.notifyResourceUpdated(
-      `sqlite://bases/${existing.base_id}/tables/${existing.table_slug}/rows/${encodeURIComponent(existing.row_id)}/comments`,
+    for(const rowId of new Set([canonicalCommentRowId(existing.row_id),existing.row_id]))this.hub.notifyResourceUpdated(
+      `sqlite://bases/${existing.base_id}/tables/${existing.table_slug}/rows/${encodeURIComponent(rowId)}/comments`,
     );
     return true;
   }
@@ -2190,10 +2274,10 @@ export class AirtableEngine {
     const baseId = tableRow.base_id;
     const tableSlug = tableRow.slug;
     const hydratedBefore = event.before
-      ? this.hydrateTableRows(baseId, tableSlug, [event.before])[0]
+      ? this.hydrateTableRows(baseId, tableSlug, [event.before],false,false)[0]
       : null;
     const hydratedAfter = event.after
-      ? this.hydrateTableRows(baseId, tableSlug, [event.after])[0]
+      ? this.hydrateTableRows(baseId, tableSlug, [event.after],false,false)[0]
       : null;
 
     // 1. Notify affected saved views
@@ -2206,6 +2290,13 @@ export class AirtableEngine {
       if (matches) {
         this.hub.notifyResourceUpdated(view.resourceUri);
       }
+    }
+
+    for(const rawField of this.driver.all<RawFieldRow>(`SELECT * FROM _mcp_fields WHERE type='link'`)){
+      const opts=JSON.parse(rawField.options_json) as FieldOptions;
+      if(opts.targetTable!==tableSlug||(opts.targetBaseId??rawField.base_id)!==baseId)continue;
+      this.hub.notifyResourceUpdated(`sqlite://bases/${rawField.base_id}/tables/${rawField.table_slug}`);
+      for(const view of this.listViews(rawField.base_id,rawField.table_slug))this.hub.notifyResourceUpdated(view.resourceUri);
     }
 
     // 2. Run matching reactive automations (unless suppressed for bulk snapshot import)

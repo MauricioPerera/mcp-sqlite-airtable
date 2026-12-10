@@ -24,6 +24,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify generated UI
+        run: npm run check:ui
+
       - name: Typecheck (Node & Worker)
         run: |
           npm run typecheck
@@ -31,6 +34,9 @@ jobs:
 
       - name: Build TypeScript
         run: npm run build
+
+      - name: Verify runtime inventory
+        run: npm run check:inventory
 
       - name: Run unit & integration tests
         run: npm test

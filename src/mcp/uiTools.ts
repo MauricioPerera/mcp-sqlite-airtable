@@ -333,8 +333,9 @@ export function attachUiSurface(
   mcp.registerTool(
     'ui_delete_page',
     {
+      annotations: {readOnlyHint:false, destructiveHint:false},
       title: 'Eliminar Página o Formulario HTMX',
-      description: 'Elimina permanentemente una vista o formulario HTMX por slug o id.',
+      description: 'Envía una vista o formulario HTMX a la papelera recuperable por slug o id.',
       inputSchema: z.object({
         page: z.string().min(1),
       }),

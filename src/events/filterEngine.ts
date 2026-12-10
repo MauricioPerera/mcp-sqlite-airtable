@@ -212,6 +212,7 @@ export function operationToEventName(operation: DbEventRecord['operation']): str
 
 export function toEventOccurrence(event: DbEventRecord): EventOccurrence {
   return {
+    ...(event.volatile?{volatile:true as const}:{}),
     eventId: event.eventId,
     name: operationToEventName(event.operation),
     timestamp: event.timestamp,

@@ -25,7 +25,7 @@ export const UserRoleSchema = z.enum(USER_ROLES);
 
 export const TableRuleSchema = z.object({
   table: z.string().min(1).max(160),
-  actions: z.array(PermissionActionSchema).min(1),
+  actions: z.array(PermissionActionSchema),
 });
 
 export type TableRule = z.infer<typeof TableRuleSchema>;
@@ -48,7 +48,11 @@ export interface UserPermissionsOverride {
   allowRawSql?: boolean;
 }
 
+export const IdentityTypeSchema = z.enum(['human', 'mcp_client', 'legacy']);
+export type IdentityType = z.infer<typeof IdentityTypeSchema>;
+
 export interface UserRecord {
+  identityType: IdentityType;
   id: string;
   name: string;
   description?: string;
@@ -65,6 +69,8 @@ export interface UserRecord {
 }
 
 export interface AuthPrincipal {
+  resolveCurrent?: () => AuthPrincipal | null;
+  authorizationId?:string;
   id: string;
   name: string;
   role: UserRole;

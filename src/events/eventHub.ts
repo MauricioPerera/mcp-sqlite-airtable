@@ -33,6 +33,7 @@ export interface EventHubOptions {
   onError?: (error: Error) => void;
   waitUntil?: (promise: Promise<unknown>) => void;
   allowPrivateWebhooks?: boolean;
+  supportsManagedWebhooks?: boolean;
   maxWebhookConcurrency?: number;
 }
 
@@ -46,16 +47,35 @@ export class TooManyStreamListenersError extends Error {
 }
 
 export class EventHub {
+  private webhookPresenter=(sub:EventSubscription,event:EventOccurrence)=>event;
+  setWebhookPresenter(presenter:(sub:EventSubscription,event:EventOccurrence)=>EventOccurrence){this.webhookPresenter=presenter;}
   public readonly bus: InMemoryServerEventBus;
   public readonly allowPrivateWebhooks: boolean;
+  public readonly supportsManagedWebhooks: boolean;
   private readonly liveServers = new Map<McpServer, ((uri: string) => boolean) | undefined>();
   private readonly externalNotifiers = new Set<ServerNotifier>();
+  private readonly webhookGuards = new Set<(subscription: EventSubscription) => boolean>();
+  addWebhookGuard(guard: (subscription: EventSubscription) => boolean): void { this.webhookGuards.add(guard); }
+  isWebhookAllowed(sub: EventSubscription): boolean { try { return [...this.webhookGuards].every(guard => guard(sub)); } catch { return false; } }
+  private durableWebhooks?: () => void;
+  useDurableWebhooks(wake: () => void): () => void {
+    this.durableWebhooks = wake;
+    return () => { if (this.durableWebhooks === wake) this.durableWebhooks = undefined; };
+  }
+  private readonly resourceListeners = new Set<(uri: string) => void>();
+
+  addResourceListener(listener: (uri: string) => void): () => void {
+    if (this.resourceListeners.size >= MAX_STREAM_LISTENERS) throw new TooManyStreamListenersError();
+    this.resourceListeners.add(listener);
+    return () => { this.resourceListeners.delete(listener); };
+  }
   private readonly streamListeners = new Map<string, StreamListener>();
   private readonly webhookQueue: BoundedWebhookQueue;
   private readonly onError?: (error: Error) => void;
   private readonly waitUntil?: (promise: Promise<unknown>) => void;
 
   constructor(options?: ((error: Error) => void) | EventHubOptions) {
+    this.supportsManagedWebhooks = typeof options==='object' ? options.supportsManagedWebhooks??true : true;
     if (typeof options === 'function') {
       this.onError = options;
       this.allowPrivateWebhooks = false;
@@ -134,6 +154,9 @@ export class EventHub {
   }
 
   notifyResourceUpdated(uri: string): void {
+    for (const listener of this.resourceListeners) {
+      try { listener(uri); } catch (err) { this.onError?.(err instanceof Error ? err : new Error(String(err))); }
+    }
     this.bus.publish({ kind: 'resource_updated', uri });
     for (const notifier of this.externalNotifiers) {
       try {
@@ -170,17 +193,18 @@ export class EventHub {
     for (const sub of subscriptions) {
       if (matchesEventSubscription(sub, event)) {
         uris.add(sub.resourceUri);
-        if (sub.webhookUrl) {
+        if (sub.webhookUrl && (!this.durableWebhooks || (event.table==='agentbase_alerts' && event.after?.delivery==='volatile')) && this.isWebhookAllowed(sub)) {
           void this.enqueueWebhookTask(() =>
-            deliverWebhook(sub, occurrence, {
+            this.isWebhookAllowed(sub) ? deliverWebhook(sub, this.webhookPresenter(sub,occurrence), {
               allowPrivate: this.allowPrivateWebhooks,
               onError: this.onError,
-            }),
-          );
+            }) : Promise.resolve(false),
+          ).catch(error=>{this.onError?.(error instanceof Error?error:new Error('No se pudo entregar la alerta volátil.'));});
         }
       }
     }
 
+    this.durableWebhooks?.();
     for (const uri of uris) {
       this.notifyResourceUpdated(uri);
     }
